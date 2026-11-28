@@ -558,6 +558,24 @@ class ManagedAuthority:
                     if task["status"] != "active" or not (claims or (item["task_id"] == credentials["task_id"]
                                 and item.get("inflight_sealed_at") is None)):
                         raise AuthorityError("read_reference_required")
+                if method in ("reference", "lease"):
+                    # An acquisition receipt represents a live claim, not an
+                    # unconditional historical acknowledgement. Never report
+                    # protection after release or alias a new claim lifetime.
+                    task = self._task(state, credentials)
+                    item = self._item(state, params.get("artifact_id"))
+                    replayed = _strict_json(old[1])
+                    claim = state["claims"].get(replayed) if isinstance(replayed, str) else None
+                    if (task["status"] != "active" or claim is None
+                            or claim.get("acquisition_request_id") != request_id
+                            or claim.get("claim_id") != replayed
+                            or claim.get("kind") != method
+                            or claim.get("artifact_id") != item["artifact_id"]
+                            or claim.get("task_id") != credentials["task_id"]
+                            or claim.get("producer_generation") != task["generation"]
+                            or claim.get("expires_at") != params.get("expires_at")):
+                        raise AuthorityError("claim_replay_not_live")
+                    return replayed
                 if method != "read":
                     return _strict_json(old[1])
                 # Reads are never payload-cached. Reauthorize and observe the
@@ -649,7 +667,8 @@ class ManagedAuthority:
                 if expiry is not None:
                     _seconds(expiry)
                 state["claims"][claim] = {"claim_id": claim, "kind": method, "artifact_id": item["artifact_id"],
-                                           "task_id": task_id, "producer_generation": task["generation"], "expires_at": expiry}
+                                           "task_id": task_id, "producer_generation": task["generation"], "expires_at": expiry,
+                                           "acquisition_request_id": request_id}
                 result, extra = claim, []
             elif method == "seal_disposable":
                 if state.get("inflight_scope_version") != 1:
@@ -894,7 +913,10 @@ class ManagedAuthority:
             raise AuthorityError("unknown_task")
         artifacts = [x for x in state["artifacts"].values() if x["task_id"] == task_id]
         ids = {x["artifact_id"] for x in artifacts}
-        claims = [x for x in state["claims"].values() if x["artifact_id"] in ids]
+        # Acquisition provenance is internal; keep the existing exact public
+        # snapshot/plan schema and all live claim protection fields unchanged.
+        claims = [{k: v for k, v in x.items() if k != "acquisition_request_id"}
+                  for x in state["claims"].values() if x["artifact_id"] in ids]
         return copy.deepcopy({"store_id": state["store_id"], "broker_epoch": state["broker_epoch"], "revision": state["revision"],
                               "task_id": task_id, "producer_generation": task["generation"], "task_status": task["status"],
                               "terminal_at": task["terminal_at"], "grace_seconds": task["grace_seconds"], "root": state["root"],
@@ -1079,7 +1101,7 @@ class ManagedAuthority:
                 with self._auto_permits_guard:
                     self._auto_permits[grant["approval_id"]] = (
                         operation_id, task_id, expected_revision,
-                        threading.get_ident(), min(limit, monotonic_expiry))
+                        threading.current_thread(), min(limit, monotonic_expiry))
             return grant
 
     @staticmethod
@@ -1197,7 +1219,7 @@ class ManagedAuthority:
         with self._auto_permits_guard:
             proof = self._auto_permits.pop(grant["approval_id"], None)
         if (proof is None or proof[:3] != (grant["operation_id"], task_id, expected_revision)
-                or proof[3] != threading.get_ident() or time.monotonic() >= proof[4]):
+                or proof[3] is not threading.current_thread() or time.monotonic() >= proof[4]):
             raise AuthorityError("inflight_live_dispatch_permit_required")
 
     def confirm_inflight_operation(self, task_id, scope_id, operation_id):
@@ -1754,6 +1776,29 @@ class AuthorityServer:
         self.close()
 
 
+# Only explicit pre-effect broker refusals are definitive. New or malformed
+# reply codes cannot authorize a retry after a request may have been delivered.
+_DEFINITIVE_PRODUCER_REFUSALS = frozenset({
+    "RECOVERY_REQUIRED", "invalid_frame", "invalid_protocol", "invalid_request_deadline",
+    "owner_capability_refused", "invalid_grace", "invalid_identifier", "invalid_capability",
+    "task_exists_or_capacity", "unknown_task", "idempotency_payload_changed",
+    "invalid_producer_capability", "producer_generation_revoked", "producer_not_active",
+    "producer_operation_refused", "invalid_request", "artifact_capacity", "invalid_artifact_policy",
+    "invalid_payload", "artifact_unavailable", "read_reference_required", "artifact_identity_changed",
+    "artifact_read_incomplete", "claim_exists", "claim_owner_refused", "claim_replay_not_live",
+    "invalid_timestamp", "sealed_artifact_new_claim_refused", "inflight_fresh_store_required",
+    "seal_requires_owned_disposable_unsealed_object", "invalid_task_transition",
+    "lock_acquisition_deadline", "deadline_expired_or_unbounded", "inherited_authority_after_fork",
+    "store_identity_changed", "store_permissions_unverified", "registry_identity_unverified",
+    "bootstrap_identity_changed", "bootstrap_identity_unverified", "stable_lock_identity_changed",
+    "managed_root_identity_changed", "unmanaged_store_entry",
+})
+_UNCERTAIN_PRODUCER_REPLIES = frozenset({
+    "producer_outcome_unknown", "authority_storage_unavailable",
+    "producer_effect_deadline_recovery_required", "producer_write_incomplete",
+})
+
+
 class ProducerClient:
     def __init__(self, socket_path, credentials=None, timeout=3):
         if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not 0 < timeout <= 3:
@@ -1782,13 +1827,21 @@ class ProducerClient:
                     if len(raw) > MAX_FRAME or not raw.endswith(b"\n"):
                         raise ValueError("invalid response")
                 result = _strict_json(raw.decode())
-        except (OSError, ValueError):
+                if type(result) is not dict or type(result.get("ok")) is not bool:
+                    raise ValueError("invalid broker response envelope")
+                if result["ok"]:
+                    if set(result) != {"ok", "result"}:
+                        raise ValueError("invalid broker success envelope")
+                elif (set(result) != {"ok", "error"} or not isinstance(result["error"], str)
+                      or result["error"] not in _DEFINITIVE_PRODUCER_REFUSALS | _UNCERTAIN_PRODUCER_REPLIES):
+                    raise ValueError("unrecognized broker refusal envelope")
+        except (OSError, ValueError, RecursionError):
             if sent:
                 self.pending_request = request_id
             raise AuthorityError("producer_outcome_unknown" if sent else "broker_unavailable") from None
-        if not result.get("ok"):
-            code = result.get("error", "broker_refused")
-            if code in ("producer_outcome_unknown", "authority_storage_unavailable", "producer_effect_deadline_recovery_required", "producer_write_incomplete"):
+        if not result["ok"]:
+            code = result["error"]
+            if code in _UNCERTAIN_PRODUCER_REPLIES:
                 self.pending_request = request_id
             raise AuthorityError(code)
         return result["result"]

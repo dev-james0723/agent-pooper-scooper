@@ -180,8 +180,9 @@ instance lose the permit; the durable pending-operation gate still
 requires independent owner review and settlement before later work.
 
 The in-flight collector uses **two-phase startup**: `start()` allocates a
-worker behind a closed admission barrier. A trusted host MUST call
-`activate()` after `start()` has returned successfully. A startup
+worker behind a closed admission barrier. A trusted host MUST activate the one-shot admission handle returned by
+`start()` (for example, `collector.start().activate()`). A handle from a
+closed or replaced worker cannot activate another worker. A startup
 interruption cannot admit an early cycle; `close()` releases the waiting
 worker only for shutdown. This candidate API is not installed to production
 or native AC/Codex/Claude hooks.

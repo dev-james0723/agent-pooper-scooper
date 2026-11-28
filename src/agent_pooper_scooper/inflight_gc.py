@@ -23,6 +23,15 @@ class InflightGCError(ValueError):
     pass
 
 
+class _StartupAdmission:
+    """One exact successful worker start; never authorize a replacement."""
+    def __init__(self, collector):
+        self._collector = collector
+
+    def activate(self):
+        return self._collector.activate(self)
+
+
 class InflightCollector:
     """Process-ephemeral owner policy; default dry-run, no global daemon.
 
@@ -53,6 +62,7 @@ class InflightCollector:
         self._thread, self._history = None, []
         self._startup_poisoned = False
         self._startup_ready = threading.Event()
+        self._startup_ticket = None
 
     def enable(self, task_id, *, execute=False, scope_id=None):
         if type(execute) is not bool:
@@ -335,13 +345,16 @@ class InflightCollector:
                 self._wake.set()
                 self._startup_ready.set()  # release startup wait to exit
                 raise
-        return self
+            self._startup_ticket = _StartupAdmission(self)
+            return self._startup_ticket
 
-    def activate(self):
-        """Explicit second-phase admission AFTER start() returned successfully."""
+    def activate(self, ticket=None):
+        """Admit only the exact successful start, once."""
         with self._lifecycle_guard:
-            if self._startup_poisoned or self._stop.is_set() or self._thread is None:
+            if (self._startup_poisoned or self._stop.is_set() or self._thread is None
+                    or ticket is None or ticket is not self._startup_ticket):
                 raise InflightGCError("collector startup cannot be activated")
+            self._startup_ticket = None
             self._startup_ready.set()
         return self
 
@@ -357,6 +370,7 @@ class InflightCollector:
 
     def close(self):
         with self._lifecycle_guard:
+            self._startup_ticket = None
             worker = self._thread
             if worker is not None:
                 self._stop.set()

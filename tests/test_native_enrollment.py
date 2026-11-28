@@ -9,8 +9,10 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from agent_pooper_scooper import authority
 from agent_pooper_scooper.authority import AuthorityError, AuthorityServer, ManagedAuthority
 from agent_pooper_scooper.inflight_gc import InflightCollector
 from agent_pooper_scooper.native_adapter import provision_binding, NativeSession
@@ -135,6 +137,45 @@ class NativeEnrollmentTests(unittest.TestCase):
         (self.b/"binding.json").chmod(0o644)
         with self.assertRaises(Exception):
             with NativeSession(str(self.b)): pass
+
+    def test_native_replay_after_release_does_not_report_protection(self):
+        a, b = self.client(self.a), self.client(self.b)
+        err, created = a.tool("artifact_write", operation_id="new-write", data_base64="YQ==")
+        self.assertFalse(err, created)
+        aid = created["artifact_id"]
+        err, claim = b.tool("artifact_reference", operation_id="old-claim", artifact_id=aid)
+        self.assertFalse(err, claim)
+        self.assertEqual(b.tool("artifact_reference", operation_id="old-claim", artifact_id=aid), (False, claim))
+        self.assertFalse(b.tool("artifact_release", operation_id="release-old", claim_id=claim["claim_id"])[0])
+        self.assertTrue(b.tool("artifact_reference", operation_id="old-claim", artifact_id=aid)[0])
+        self.assertFalse(a.tool("artifact_seal", operation_id="seal", artifact_id=aid)[0])
+        self.assertTrue(b.tool("artifact_reference", operation_id="old-claim", artifact_id=aid)[0])
+        self.assertEqual(self.owner.snapshot("task-a")["references"], [])
+
+    def test_malformed_actual_wire_envelopes_keep_durable_fence(self):
+        raw_replies = ('{}', '{"ok":1,"result":"not-boolean"}', '{"ok":false,"error":"unrecognized_reply"}',
+                       '{"ok":false,"error":17}', '{"ok":true,"result":null,"extra":true}',
+                       '{"ok":true,"ok":false,"error":"invalid_payload"}')
+        original_json = authority._json
+        for i, raw in enumerate(raw_replies):
+            with self.subTest(raw=raw):
+                task = "wire-task-" + str(i); binding = self.root/task
+                provision_binding(self.owner, str(binding), self.server.socket_path, "codex", task, "fixture")
+                def wire(value):
+                    if isinstance(value, dict) and set(value) == {"ok", "result"} and value["ok"] is True:
+                        return raw
+                    return original_json(value)
+                with NativeSession(str(binding)) as session:
+                    with mock.patch.object(authority, "_json", side_effect=wire):
+                        with self.assertRaises(AuthorityError) as caught:
+                            session.call("artifact_write", {"operation_id":"wire-write", "data_base64":"YQ=="})
+                    self.assertEqual(caught.exception.code, "producer_outcome_unknown")
+                    self.assertIsNotNone(session.client.pending_request)
+                self.assertTrue((binding/"pending.json").is_file())
+                self.assertEqual(len(self.owner.snapshot(task)["artifacts"]), 1)
+                with self.assertRaises(Exception):
+                    with NativeSession(str(binding)):
+                        pass
 
     def test_bad_success_shape_retains_durable_fence(self):
         with NativeSession(str(self.a)) as session:

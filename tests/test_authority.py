@@ -118,6 +118,29 @@ class AuthorityTests(unittest.TestCase):
                     self.prepare(fence, snap["artifacts"][0], grant)
             self.owner.producer_call(other, "release", {"claim_id": claim})
 
+    def test_live_claim_acquisition_replay_cannot_alias_released_or_reacquired_claim(self):
+        artifact = self.call("write", data=b"protected fixture", artifact_class="temp", disposable=True)
+        other = self.owner.register("other", "consumer")
+        for method, key in (("reference", "claim_id"), ("lease", "lease_id")):
+            with self.subTest(method=method):
+                params = {"artifact_id": artifact, key: method + "-fixed-claim"}
+                if method == "lease":
+                    params["expires_at"] = "2000-01-01T00:00:00Z"
+                acquire = lambda: self.owner.producer_call(other, method, params, request_id=method+"-first")
+                claim = acquire()
+                self.assertEqual(acquire(), claim)
+                self.owner.producer_call(other, "release", {"claim_id": claim})
+                with self.assertRaises(authority.AuthorityError):
+                    acquire()
+                # A new acquisition with the same identifier is a different
+                # lease/reference lifetime, not the first request's success.
+                self.assertEqual(self.owner.producer_call(other, method, params, request_id=method+"-second"), claim)
+                with self.assertRaises(authority.AuthorityError):
+                    acquire()
+                self.owner.producer_call(other, "release", {"claim_id": claim})
+        self.assertEqual(self.owner.snapshot("task")["references"], [])
+        self.assertEqual(self.owner.snapshot("task")["leases"], [])
+
     def test_approval_revision_and_payload_are_exact(self):
         snap, item, grant = self.finished()
         self.assertEqual(self.owner.snapshot("task")["revision"], snap["revision"])

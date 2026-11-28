@@ -1279,6 +1279,48 @@ class InflightArtifactTests(unittest.TestCase):
             acknowledge_uncertain=True)
         self.assertEqual(receipt["observed_outcome"], "no_intent")
 
+    def test_dispatch_permit_binds_issuing_thread_object_not_reusable_identifier(self):
+        import threading
+        obj = self.a.write(b"thread-fence-fixture")
+        self.a.seal_disposable(obj)
+        time.sleep(1.07)
+        scope = self.scope(); plan = self.take(obj); operation = "thread-bound-permit"
+        grants = []
+        def issue():
+            grants.append(executor.approve_plan(self.owner, plan, operation, scope_id=scope))
+        issuer = threading.Thread(target=issue); issuer.start(); issuer.join(5)
+        self.assertFalse(issuer.is_alive()); self.assertEqual(len(grants), 1)
+        grant = grants[0]
+        proof = self.owner._auto_permits[grant["approval_id"]]
+        self.assertIs(proof[3], issuer)
+        refused = []
+        def consume():
+            try:
+                self.owner._consume_auto_permit(grant, "task-a", plan["revision"])
+            except AuthorityError as exc:
+                refused.append(exc.code)
+        replacement = threading.Thread(target=consume); replacement.start(); replacement.join(5)
+        self.assertFalse(replacement.is_alive())
+        self.assertEqual(refused, ["inflight_live_dispatch_permit_required"])
+        self.assertFalse(self.owner.snapshot("task-a")["artifacts"][0]["retired"])
+
+    def test_activation_is_bound_to_the_successful_start(self):
+        gc = InflightCollector(self.owner, interval_seconds=.1)
+        self.addCleanup(gc.close)
+        gc.enable("task-a")
+        old = gc.start()
+        gc.close()
+        current = gc.start()
+        with self.assertRaises(InflightGCError):
+            old.activate()
+        gc.notify(); time.sleep(.2)
+        self.assertEqual(gc.status()["cycles_recorded"], 0)
+        current.activate(); gc.notify()
+        deadline = time.monotonic()+1
+        while time.monotonic()<deadline and gc.status()["cycles_recorded"]==0:
+            time.sleep(.02)
+        self.assertGreaterEqual(gc.status()["cycles_recorded"], 1)
+
     def test_queued_wake_and_interrupted_start_never_admit_first_gc_cycle(self):
         import threading
         gc = InflightCollector(self.owner, interval_seconds=.1)
@@ -1306,10 +1348,10 @@ class InflightArtifactTests(unittest.TestCase):
         self.addCleanup(gc.close)
         gc.enable("task-a")
         gc.notify()
-        gc.start()
+        ticket = gc.start()
         time.sleep(.1)
         self.assertEqual(gc.status()["cycles_recorded"], 0)
-        gc.activate()
+        ticket.activate()
         gc.notify()
         deadline = time.monotonic()+1
         while time.monotonic()<deadline and gc.status()["cycles_recorded"]==0:
