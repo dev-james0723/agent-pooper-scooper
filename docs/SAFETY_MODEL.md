@@ -8,7 +8,7 @@ ALL of the following must hold:
 
 1. The target is inside an owner-approved, dedicated disposable scratch root.
 2. A validated manifest records the producer task, host, artifact type, identity and explicit disposable classification.
-3. The producer task is terminal, the retention period expired, and no other active, paused, resumable or dependent task holds a reference.
+3. The producer task is terminal **or** a newly managed disposable artifact is explicitly sealed in an active task under the [in-flight broker protocol](INFLIGHT_GC.md); its retention grace elapsed and no other active, paused, resumable or dependent task holds a reference. In-flight operation additionally requires an exact owner-reviewed plan and approved scope. Historic/unknown file deletion remains prohibited.
 4. The executor rechecks the path and real file identity immediately before the operation, rejecting symlinks, unknown mount boundaries and changed inodes.
 5. The action has sufficient scoped authorization and is logged with an auditable receipt.
 

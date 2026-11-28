@@ -212,8 +212,14 @@ def _mkdir_new(path):
 
 
 def _run(argv, *, cwd, phase, runner):
+    # Never let a calling source checkout or Python user configuration
+    # substitute for the verified wheel in the installed environment.
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("PYTHON") and key != "__PYVENV_LAUNCHER__"}
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONSAFEPATH"] = "1"
     result = runner(argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
-                    text=True, timeout=180, check=False)
+                    text=True, timeout=180, check=False, env=env)
     if result.returncode:
         raise InstallError(phase + "_failed")
     return result.stdout.strip()
@@ -239,8 +245,12 @@ def install(plan, *, platform=None, runner=subprocess.run, builder=None):
     # Venv and its installer own this new private tree. No existing environment
     # is adopted, cleared or upgraded.
     _mkdir_new(paths["venv"])
-    (builder or venv.EnvBuilder(with_pip=True, symlinks=False)).create(paths["venv"])
+    (builder or venv.EnvBuilder(with_pip=False, symlinks=False)).create(paths["venv"])
     python = str(paths["venv"] / "bin" / "python")
+    # Bootstrap only from Python's bundled wheels under the same isolated,
+    # bounded subprocess contract used for subsequent offline installation.
+    _run([python, "-I", "-m", "ensurepip", "--upgrade", "--default-pip"],
+         cwd=paths["prefix"], phase="offline_pip_bootstrap", runner=runner)
     _run([python, "-I", "-m", "pip", "--isolated", "install", "--no-index", "--no-deps",
           "--no-cache-dir", "--disable-pip-version-check", str(paths["wheel_copy"])],
          cwd=paths["prefix"], phase="offline_wheel_install", runner=runner)

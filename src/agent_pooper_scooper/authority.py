@@ -8,8 +8,10 @@ effect. Raw same-UID filesystem/mount/namespace writers are outside this model.
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 import base64
 import copy
+import ctypes
 import fcntl
 import hashlib
 import hmac
@@ -23,6 +25,8 @@ import socket
 import socketserver
 import sqlite3
 import stat
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -35,6 +39,73 @@ MAX_FRAME = 1024 * 1024
 MAX_OBJECTS = 1024
 MAX_FENCE_SECONDS = 30
 CONTROL_VERSION = 2
+
+
+@lru_cache(maxsize=1)
+def _boot_identity():
+    """Kernel boot identity; never infer a new boot from old monotonic values."""
+    try:
+        if sys.platform == "darwin":
+            # kern.boottime is adjusted after calendar clock corrections in
+            # XNU. The per-boot session UUID stays constant across NTP
+            # changes, but rotates when macOS boots again.
+            raw = subprocess.check_output(
+                ("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"),
+                timeout=2, stderr=subprocess.DEVNULL).decode("ascii", "strict").strip()
+            if not re.fullmatch(r"[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}", raw):
+                raise ValueError("unrecognized kernel boot session UUID")
+            return "darwin:" + raw.lower()
+        if sys.platform.startswith("linux"):
+            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as stream:
+                value = stream.read(80).strip()
+            if not re.fullmatch(r"[0-9a-f-]{36}", value):
+                raise ValueError("unrecognized linux boot UUID")
+            return "linux:" + value
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    # Unsupported or unreadable boot identity must not silently authorize
+    # native automatic deletion; a supported host adapter is required.
+    raise AuthorityError("kernel_boot_identity_unverified")
+
+
+@lru_cache(maxsize=1)
+def _continuous_clock_backend():
+    """Return suspended-time-inclusive kernel clock, or fail closed.
+
+    mach_continuous_time includes sleeps on Darwin; ordinary time.monotonic
+    uses mach_absolute_time and excludes sleep. CLOCK_BOOTTIME includes
+    suspend on Linux. A host that cannot supply either cannot issue a
+    durable automatic retirement grant.
+    """
+    if sys.platform == "darwin":
+        try:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            lib.mach_continuous_time.restype = ctypes.c_uint64
+            lib.mach_continuous_time.argtypes = []
+            class Timebase(ctypes.Structure):
+                _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+            info = Timebase()
+            lib.mach_timebase_info.restype = ctypes.c_int
+            lib.mach_timebase_info.argtypes = [ctypes.POINTER(Timebase)]
+            if lib.mach_timebase_info(ctypes.byref(info)) != 0 or not info.denom:
+                raise ValueError("unverified Mach clock conversion")
+            return (lib.mach_continuous_time, info.numer / (info.denom * 1e9))
+        except (OSError, AttributeError, ValueError):
+            pass
+    if sys.platform.startswith("linux") and hasattr(time, "CLOCK_BOOTTIME"):
+        return ("linux", time.CLOCK_BOOTTIME)
+    raise AuthorityError("suspend_aware_clock_unavailable")
+
+
+def _continuous_time():
+    backend, scale = _continuous_clock_backend()
+    result = (time.clock_gettime(scale) if backend == "linux"
+              else backend() * scale)
+    if not isinstance(result, float) or not math.isfinite(result) or result < 0:
+        raise AuthorityError("suspend_aware_clock_invalid")
+    return result
+
+
 _LOCKS = {}
 _LOCKS_GUARD = threading.Lock()
 
@@ -180,7 +251,11 @@ class ManagedAuthority:
                              "owner_hash": _secret_hash(owner_key), "store_identity": [st.st_dev, st.st_ino],
                              "lock_identity": [lock.st_dev, lock.st_ino],
                              "root": {"path": path + "/artifacts", "dev": dst.st_dev, "ino": dst.st_ino, "uid": dst.st_uid},
-                             "tasks": {}, "artifacts": {}, "claims": {}, "recovery_required": False}
+                             "tasks": {}, "artifacts": {}, "claims": {}, "recovery_required": False,
+                             # Present only in stores newly created by the in-flight implementation.
+                             # Never automatically adopt pre-existing APS stores on upgrade.
+                             "inflight_scope_version": 1,
+                             "inflight_policies": {}, "inflight_settlements": {}}
                     dbst = os.stat("registry.sqlite3", dir_fd=control, follow_symlinks=False)
                     header = {k: state[k] for k in ("schema_version", "store_id", "owner_hash", "store_identity", "lock_identity", "root")}
                     header["registry_identity"] = [dbst.st_dev, dbst.st_ino]
@@ -235,6 +310,11 @@ class ManagedAuthority:
         self.path = os.fspath(path)
         self.owner_key = owner_key
         self._pid = os.getpid()
+        # Process-local SINGLE-USE auto-dispatch admission. A restarted
+        # owner, replayed approval, or another caller cannot arm a prior
+        # persisted scope grant. The durable pending gate remains fail-closed.
+        self._auto_permits = {}
+        self._auto_permits_guard = threading.Lock()
         parent, name = disk._open_parent(self.path)
         try:
             fd = os.open(name, disk._DIR_FLAGS, dir_fd=parent)
@@ -362,12 +442,16 @@ class ManagedAuthority:
                 mutex.release()
 
     @staticmethod
-    def _commit(conn, state, statements=()):
+    def _commit(conn, state, statements=(), *, deadline=None):
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute("UPDATE state SET body=? WHERE id=1", (_json(state),))
             for sql, params in statements:
                 conn.execute(sql, params)
+            # Recheck just before durable grant commit; a delayed SQL write
+            # cannot mint a consent or charge quota after cycle admission.
+            if deadline is not None and time.monotonic() >= deadline:
+                raise AuthorityError("approval_deadline_expired")
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -469,7 +553,10 @@ class ManagedAuthority:
                 if method == "read":
                     task = self._task(state, credentials)
                     item = self._item(state, params.get("artifact_id"))
-                    if task["status"] != "active" or not (item["task_id"] == credentials["task_id"] or any(c["task_id"] == credentials["task_id"] and c["artifact_id"] == item["artifact_id"] for c in state["claims"].values())):
+                    claims = any(c["task_id"] == credentials["task_id"] and c["artifact_id"] == item["artifact_id"]
+                                 for c in state["claims"].values())
+                    if task["status"] != "active" or not (claims or (item["task_id"] == credentials["task_id"]
+                                and item.get("inflight_sealed_at") is None)):
                         raise AuthorityError("read_reference_required")
                 if method != "read":
                     return _strict_json(old[1])
@@ -478,7 +565,8 @@ class ManagedAuthority:
             task = self._task(state, credentials)
             allowed = {"start": set(), "read": {"artifact_id"}, "write": {"data", "artifact_class", "disposable"},
                        "reference": {"artifact_id", "claim_id"}, "lease": {"artifact_id", "lease_id", "expires_at"},
-                       "release": {"claim_id"}, "terminal": {"status"}, "set_state": {"status"}}
+                       "release": {"claim_id"}, "seal_disposable": {"artifact_id"},
+                       "terminal": {"status"}, "set_state": {"status"}}
             if method not in allowed or set(params) - allowed[method]:
                 raise AuthorityError("producer_operation_refused")
             if task["status"] != "active" and method not in ("release",):
@@ -533,7 +621,9 @@ class ManagedAuthority:
             elif method == "read":
                 item = self._item(state, params.get("artifact_id"))
                 owns = item["task_id"] == task_id or any(c["task_id"] == task_id and c["artifact_id"] == item["artifact_id"] for c in state["claims"].values())
-                if not owns:
+                if not owns or (item.get("inflight_sealed_at") is not None
+                                and not any(c["task_id"] == task_id and c["artifact_id"] == item["artifact_id"]
+                                            for c in state["claims"].values())):
                     raise AuthorityError("read_reference_required")
                 fd = os.open(item["name"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=root)
                 try:
@@ -550,6 +640,8 @@ class ManagedAuthority:
                 extra = []
             elif method in ("reference", "lease"):
                 item = self._item(state, params.get("artifact_id"))
+                if item.get("inflight_sealed_at") is not None:
+                    raise AuthorityError("sealed_artifact_new_claim_refused")
                 claim = _id(params.get("claim_id") or params.get("lease_id") or uuid.uuid4().hex)
                 if claim in state["claims"]:
                     raise AuthorityError("claim_exists")
@@ -559,6 +651,20 @@ class ManagedAuthority:
                 state["claims"][claim] = {"claim_id": claim, "kind": method, "artifact_id": item["artifact_id"],
                                            "task_id": task_id, "producer_generation": task["generation"], "expires_at": expiry}
                 result, extra = claim, []
+            elif method == "seal_disposable":
+                if state.get("inflight_scope_version") != 1:
+                    raise AuthorityError("inflight_fresh_store_required")
+                item = self._item(state, params.get("artifact_id"))
+                if (item["task_id"] != task_id or item["class"] in schema.PROTECTED_CLASSES
+                        or not item["disposable"] or item.get("inflight_sealed_at") is not None):
+                    raise AuthorityError("seal_requires_owned_disposable_unsealed_object")
+                # The entire file was durably closed by the broker's write path.
+                # Seal relinquishes future producer reads and forbids new claims.
+                # It is NOT cleanup authority: a reviewed owner grant is still mandatory.
+                item["inflight_sealed_at"] = _iso()
+                item["inflight_sealed_boot_id"] = _boot_identity()
+                item["inflight_sealed_continuous"] = _continuous_time()
+                result, extra = {"status": "sealed", "artifact_id": item["artifact_id"]}, []
             elif method == "release":
                 claim = state["claims"].get(params.get("claim_id"))
                 if claim is None or claim["task_id"] != task_id:
@@ -581,8 +687,8 @@ class ManagedAuthority:
             self._commit(conn, state, extra)
             return data if method == "read" else result
 
-    def snapshot(self, task_id):
-        with self._locked() as (conn, state, root, deadline):
+    def snapshot(self, task_id, *, deadline=None):
+        with self._locked(deadline) as (conn, state, root, limit):
             result = self._snapshot(state, task_id)
             result["pending_operations"] = self._pending(conn, state, task_id)
             return result
@@ -750,6 +856,37 @@ class ManagedAuthority:
         with self._locked() as (conn, state, root, deadline):
             return self._pending(conn, state, task_id)
 
+    def pending_inflight_scope_reviews(self, task_id=None):
+        """Owner-only discovery of grants before or after a durable unlink.
+
+        The retired-intent listing alone does not reveal an approved grant
+        whose collector was interrupted before prepare(), or a reconciled
+        intent whose original approval remains unresolved. No owner tokens,
+        raw paths or artifact contents are returned.
+        """
+        if task_id is not None:
+            _id(task_id)
+        with self._locked() as (conn, state, root, deadline):
+            rows = []
+            for scope in state.get("inflight_policies", {}).values():
+                operation_id = scope.get("pending_operation_id")
+                if (not operation_id or (task_id is not None
+                                         and scope["task_id"] != task_id)):
+                    continue
+                records = conn.execute(
+                    "SELECT outcome FROM intents WHERE operation=?",
+                    (operation_id,)).fetchall()
+                status = "NO_INTENT_REVIEW_REQUIRED" if not records else (
+                    "RECOVERY_REQUIRED" if any(x[0] in ("pending", "unknown") for x in records)
+                    else "OWNER_SETTLEMENT_REVIEW_REQUIRED")
+                rows.append({"task_id": scope["task_id"], "scope_id": scope["scope_id"],
+                             "operation_id": operation_id,
+                             "status": status,
+                             "intents": len(records),
+                             "scope_revoked": bool(scope["revoked"]),
+                             "owner_action": "inspect exact operation; reconcile, confirm or settle"})
+            return sorted(rows, key=lambda x: (x["task_id"], x["scope_id"]))
+
     @staticmethod
     def _snapshot(state, task_id):
         task = state["tasks"].get(_id(task_id))
@@ -766,13 +903,113 @@ class ManagedAuthority:
                               "inventory": list(state["artifacts"].values()),
                               "leases": [x for x in claims if x["kind"] == "lease"], "recovery_required": state["recovery_required"]})
 
-    def approve(self, task_id, plan_digest, artifact_ids, expected_revision, operation_id, ttl_seconds=30):
+    @staticmethod
+    def _reviewed_scope(state, task_id, scope_id):
+        """Validate a prior exact-owner scope review; never producer authority."""
+        ident = _id(scope_id)
+        task = state["tasks"].get(_id(task_id))
+        policy = state.get("inflight_policies", {}).get(ident)
+        if (state.get("inflight_scope_version") != 1 or task is None
+                or task["status"] != "active" or policy is None
+                or policy["store_id"] != state["store_id"] or policy["task_id"] != task_id
+                or policy["producer_generation"] != task["generation"]
+                or policy["root"] != {k: state["root"][k] for k in ("dev", "ino", "uid")}
+                or policy.get("boot_id") != _boot_identity()
+                or policy["revoked"] or _now() >= _seconds(policy["expires_at"])
+                or not isinstance(policy.get("monotonic_issued"), (float, int))
+                or not isinstance(policy.get("monotonic_expires"), (float, int))
+                or time.monotonic() < policy["monotonic_issued"]
+                or time.monotonic() >= policy["monotonic_expires"]
+                or not isinstance(policy.get("continuous_issued"), (float, int))
+                or not isinstance(policy.get("continuous_expires"), (float, int))
+                or not policy["continuous_issued"] <= _continuous_time() < policy["continuous_expires"]):
+            raise AuthorityError("inflight_reviewed_scope_required")
+        return policy
+
+    def review_inflight_scope(self, task_id, *, review_id, max_objects=16,
+                              max_bytes=4 * 1024 * 1024, ttl_seconds=900):
+        """Trusted-owner approval of a *bounded* future broker-temp policy.
+
+        This distinct operation MUST follow an independent operator review.
+        A producer or skill cannot call it via the broker. Every later exact
+        plan is still checked, and cumulative budget is durably charged before
+        any collection effect. Unknown and legacy files are never included.
+        """
+        _id(review_id)
+        if (type(max_objects) is not int or not 1 <= max_objects <= 32
+                or type(max_bytes) is not int or not 1 <= max_bytes <= 16 * 1024 * 1024
+                or type(ttl_seconds) is not int or not 1 <= ttl_seconds <= 3600):
+            raise AuthorityError("invalid_inflight_scope_budget")
+        with self._locked() as (conn, state, root, deadline):
+            self._gate(state)
+            task = state["tasks"].get(_id(task_id))
+            if (state.get("inflight_scope_version") != 1
+                    or "inflight_policies" not in state or task is None
+                    or task["status"] != "active"):
+                raise AuthorityError("inflight_scope_new_store_active_task_required")
+            # A lost owner response must NOT mint another budget under one
+            # operator decision. Bind review IDs durably to exact payloads.
+            for existing in state["inflight_policies"].values():
+                if existing["review_id"] == review_id:
+                    if (existing["task_id"] != task_id
+                            or existing["max_objects"] != max_objects
+                            or existing["max_bytes"] != max_bytes
+                            or existing["requested_ttl_seconds"] != ttl_seconds):
+                        raise AuthorityError("inflight_review_replay_changed")
+                    return copy.deepcopy(existing)
+            scope_id = uuid.uuid4().hex
+            policy = {"scope_id": scope_id, "review_id": review_id,
+                      "requested_ttl_seconds": ttl_seconds,
+                      "boot_id": _boot_identity(),
+                      "monotonic_issued": time.monotonic(),
+                      "monotonic_expires": time.monotonic() + ttl_seconds,
+                      "continuous_issued": _continuous_time(),
+                      "continuous_expires": _continuous_time() + ttl_seconds,
+                      "pending_operation_id": None,
+                      "store_id": state["store_id"], "task_id": task_id,
+                      "producer_generation": task["generation"],
+                      "root": {k: state["root"][k] for k in ("dev", "ino", "uid")},
+                      "artifact_class": "temp", "max_objects": max_objects,
+                      "max_bytes": max_bytes, "used_objects": 0, "used_bytes": 0,
+                      "expires_at": _iso(_now() + ttl_seconds), "revoked": False}
+            state["inflight_policies"][scope_id] = policy
+            state["revision"] += 1
+            self._commit(conn, state)
+            return copy.deepcopy(policy)
+
+    def inspect_inflight_scope(self, task_id, scope_id):
+        with self._locked() as (conn, state, root, deadline):
+            self._gate(state)
+            return copy.deepcopy(self._reviewed_scope(state, task_id, scope_id))
+
+    def revoke_inflight_scope(self, task_id, scope_id):
+        """Trusted owner may revoke even if the scope expired or task paused.
+
+        Revocation is a one-way safety operation. A clock jump that makes
+        consent appear expired must never prevent the owner from cancelling
+        it permanently before a later time correction.
+        """
+        with self._locked() as (conn, state, root, deadline):
+            policy = state.get("inflight_policies", {}).get(_id(scope_id))
+            if (policy is None or policy.get("store_id") != state["store_id"]
+                    or policy.get("task_id") != _id(task_id)
+                    or policy.get("root") !=
+                       {k: state["root"][k] for k in ("dev", "ino", "uid")}):
+                raise AuthorityError("inflight_scope_revocation_owner_mismatch")
+            if not policy["revoked"]:
+                policy["revoked"] = True
+                state["revision"] += 1
+                self._commit(conn, state)
+            return {"scope_id": scope_id, "revoked": True}
+
+    def approve(self, task_id, plan_digest, artifact_ids, expected_revision, operation_id, ttl_seconds=30,
+                *, scope_id=None, deadline=None):
         _collection_id(operation_id)
         if not isinstance(plan_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", plan_digest) or not artifact_ids or len(set(artifact_ids)) != len(artifact_ids):
             raise AuthorityError("invalid_approval_payload")
         if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= 300:
             raise AuthorityError("invalid_approval_expiry")
-        with self._locked() as (conn, state, root, deadline):
+        with self._locked(deadline) as (conn, state, root, limit):
             self._gate(state)
             snap = self._snapshot(state, task_id)
             if type(expected_revision) is not int or state["revision"] != expected_revision:
@@ -782,15 +1019,241 @@ class ManagedAuthority:
                     raise AuthorityError("approval_object_owner_mismatch")
             binding = {"store_id": state["store_id"], "task_id": task_id, "producer_generation": snap["producer_generation"],
                        "plan_digest": plan_digest, "artifact_ids": sorted(artifact_ids), "revision": expected_revision, "operation_id": operation_id}
+            if scope_id is not None:
+                binding["scope_id"] = _id(scope_id)
             for (body,) in conn.execute("SELECT body FROM approvals"):
                 old = _strict_json(body)
                 if old["operation_id"] == operation_id:
                     if any(old[k] != v for k, v in binding.items()):
                         raise AuthorityError("idempotency_payload_changed")
                     return old
-            grant = dict(binding, approval_id=uuid.uuid4().hex, expires_at=_iso(_now() + ttl_seconds))
-            self._commit(conn, state, [("INSERT INTO approvals VALUES(?,?)", (grant["approval_id"], _json(grant)))])
+            policy = None
+            if scope_id is not None:
+                # Durable per-task in-flight operation gate. No alternate
+                # previously approved scope can bypass a missing completion
+                # receipt after any crash, timeout or caught exception.
+                if any(p["task_id"] == task_id and p.get("pending_operation_id")
+                       for p in state.get("inflight_policies", {}).values()):
+                    raise AuthorityError("inflight_prior_operation_needs_owner_reconciliation")
+                policy = self._reviewed_scope(state, task_id, scope_id)
+                # Multi-object failure is not an atomic batch. Automatic
+                # scopes grant exactly ONE object per reviewed plan; manual
+                # exact-set approvals retain the legacy multi-object path.
+                if len(artifact_ids) != 1:
+                    raise AuthorityError("inflight_scope_single_artifact_only")
+                batch_bytes = 0
+                for artifact_id in artifact_ids:
+                    item = self._item(state, artifact_id)
+                    if (item["origin_store_id"] != state["store_id"]
+                            or item["class"] != policy["artifact_class"]
+                            or not item["disposable"] or not item.get("inflight_sealed_at")
+                            or item["origin_generation"] != policy["producer_generation"]
+                            or any(claim["artifact_id"] == artifact_id for claim in state["claims"].values())):
+                        raise AuthorityError("inflight_policy_artifact_not_eligible")
+                    batch_bytes += item["size"]
+                if (policy["used_objects"] + len(artifact_ids) > policy["max_objects"]
+                        or policy["used_bytes"] + batch_bytes > policy["max_bytes"]):
+                    raise AuthorityError("inflight_scope_quota_exhausted")
+                policy["used_objects"] += len(artifact_ids)
+                policy["used_bytes"] += batch_bytes
+                policy["pending_operation_id"] = operation_id
+            if time.monotonic() >= limit:
+                raise AuthorityError("approval_deadline_expired")
+            grant_expiry = _now() + ttl_seconds
+            monotonic_expiry = time.monotonic() + ttl_seconds
+            continuous_expiry = _continuous_time() + ttl_seconds
+            if policy is not None:
+                grant_expiry = min(grant_expiry, _seconds(policy["expires_at"]))
+                monotonic_expiry = min(monotonic_expiry, policy["monotonic_expires"])
+                continuous_expiry = min(continuous_expiry, policy["continuous_expires"])
+            grant = dict(binding, approval_id=uuid.uuid4().hex,
+                         boot_id=_boot_identity(),
+                         expires_at=_iso(grant_expiry),
+                         monotonic_issued=time.monotonic(),
+                         monotonic_expires=monotonic_expiry,
+                         continuous_issued=_continuous_time(),
+                         continuous_expires=continuous_expiry)
+            self._commit(conn, state, [("INSERT INTO approvals VALUES(?,?)", (grant["approval_id"], _json(grant)))],
+                         deadline=limit if deadline is not None else None)
+            if policy is not None:
+                with self._auto_permits_guard:
+                    self._auto_permits[grant["approval_id"]] = (
+                        operation_id, task_id, expected_revision,
+                        threading.get_ident(), min(limit, monotonic_expiry))
             return grant
+
+    @staticmethod
+    def _pending_inflight_policy(state, task_id, scope_id, operation_id):
+        """Resolve immutable operation binding without requiring an unexpired scope.
+
+        Post-effect ACK and recovery must work after pause/resume/expiry. They
+        may only settle an earlier reviewed operation, never issue a new grant.
+        """
+        scope_id, operation_id = _id(scope_id), _collection_id(operation_id)
+        task = state["tasks"].get(_id(task_id))
+        policy = state.get("inflight_policies", {}).get(scope_id)
+        if (task is None or policy is None or policy.get("task_id") != task_id
+                or policy.get("store_id") != state["store_id"]
+                or policy.get("pending_operation_id") != operation_id):
+            raise AuthorityError("inflight_operation_ack_binding_mismatch")
+        return policy
+
+    @staticmethod
+    def _verify_inflight_operation(conn, state, root, task_id, policy, operation_id):
+        """Check original owner approval, intent and exact durable outcome.
+
+        Returns one of confirmed_unlinked, reconciled_*, not_removed, no_intent.
+        Never infers successful deletion from a missing file or an empty result.
+        """
+        approval_rows = conn.execute("SELECT body FROM approvals").fetchall()
+        grants = [_strict_json(r[0]) for r in approval_rows
+                  if _strict_json(r[0]).get("operation_id") == operation_id]
+        if len(grants) != 1:
+            raise AuthorityError("inflight_settlement_grant_missing_or_ambiguous")
+        grant = grants[0]
+        if (grant.get("scope_id") != policy["scope_id"]
+                or grant.get("store_id") != state["store_id"]
+                or grant.get("task_id") != task_id
+                or grant.get("producer_generation") != policy["producer_generation"]
+                or len(grant.get("artifact_ids", [])) != 1):
+            raise AuthorityError("inflight_settlement_grant_mismatch")
+        artifact_id = grant["artifact_ids"][0]
+        item = state["artifacts"].get(artifact_id)
+        if (item is None or item["task_id"] != task_id or
+                item["origin_store_id"] != state["store_id"]):
+            raise AuthorityError("inflight_settlement_object_mismatch")
+        rows = conn.execute(
+            "SELECT artifact,body,outcome,receipt FROM intents WHERE operation=?",
+            (operation_id,)).fetchall()
+        if not rows:
+            # Every executor retirement durably writes an intent before
+            # unlink, under the SAME broker mutex/flock used by settlement.
+            # Owner's revision change below fences a not-yet-started executor.
+            return "no_intent", artifact_id
+        if len(rows) != 1 or rows[0][0] != artifact_id:
+            raise AuthorityError("inflight_settlement_intent_mismatch")
+        _, body_raw, outcome, receipt_raw = rows[0]
+        if outcome in ("pending", "unknown"):
+            raise AuthorityError("RECOVERY_REQUIRED")
+        body = _strict_json(body_raw)
+        if (body.get("kind") != "retirement"
+                or body.get("store_id") != state["store_id"]
+                or body.get("task_id") != task_id
+                or body.get("operation_id") != operation_id
+                or body.get("artifact_id") != artifact_id
+                or body.get("plan_digest") != grant.get("plan_digest")
+                or body.get("approval_id") != grant.get("approval_id")
+                or any(body.get("expected_identity", {}).get(key) != item[key]
+                       for key in IDENTITY_FIELDS)):
+            raise AuthorityError("inflight_settlement_intent_mismatch")
+        if receipt_raw is None:
+            raise AuthorityError("inflight_settlement_receipt_missing")
+        receipt = _strict_json(receipt_raw)
+        if (not isinstance(receipt, dict) or receipt.get("outcome") != outcome
+                or receipt.get("store_id") != state["store_id"]
+                or receipt.get("operation_id") != operation_id
+                or receipt.get("artifact_id") != artifact_id
+                or receipt.get("plan_digest") != body["plan_digest"]
+                or receipt.get("identity") != body["expected_identity"]
+                or not item["retired"] or item["pending"]):
+            raise AuthorityError("inflight_settlement_receipt_mismatch")
+        try:
+            found = os.stat(item["name"], dir_fd=root, follow_symlinks=False)
+        except FileNotFoundError:
+            found = None
+        if outcome == "unlinked":
+            post = receipt.get("post_unlink")
+            expected = body["expected_identity"]
+            if (found is not None or receipt.get("namespace_absent") is not True
+                    or not isinstance(post, dict)
+                    or (post.get("dev"), post.get("ino"), post.get("nlink")) !=
+                       (expected["dev"], expected["ino"], 0)
+                    or type(receipt.get("removed_bytes")) is not int
+                    or receipt["removed_bytes"] != item["size"]):
+                raise AuthorityError("inflight_settlement_unlink_unverified")
+            return "confirmed_unlinked", artifact_id
+        if outcome in ("reconciled_missing", "reconciled_present", "not_removed"):
+            if outcome == "reconciled_present":
+                if (found is None or _identity(found) != body["expected_identity"]):
+                    raise AuthorityError("inflight_settlement_reconciled_identity_changed")
+            elif outcome == "reconciled_missing" and found is not None:
+                raise AuthorityError("inflight_settlement_reconciled_identity_changed")
+            elif outcome == "not_removed" and (
+                found is None or _identity(found) != body["expected_identity"]):
+                raise AuthorityError("inflight_settlement_not_removed_identity_changed")
+            return outcome, artifact_id
+        raise AuthorityError("inflight_settlement_outcome_unverified")
+
+    def discard_auto_permit(self, operation_id):
+        """No effect retry after an interrupted owner-side collector cycle."""
+        with self._auto_permits_guard:
+            for grant_id, proof in list(self._auto_permits.items()):
+                if proof[0] == operation_id:
+                    del self._auto_permits[grant_id]
+
+    def _consume_auto_permit(self, grant, task_id, expected_revision):
+        if os.getpid() != self._pid:
+            raise AuthorityError("inherited_owner_auto_permit_refused")
+        with self._auto_permits_guard:
+            proof = self._auto_permits.pop(grant["approval_id"], None)
+        if (proof is None or proof[:3] != (grant["operation_id"], task_id, expected_revision)
+                or proof[3] != threading.get_ident() or time.monotonic() >= proof[4]):
+            raise AuthorityError("inflight_live_dispatch_permit_required")
+
+    def confirm_inflight_operation(self, task_id, scope_id, operation_id):
+        """ACK a verified unlink; never extend an expired/revoked policy."""
+        with self._locked() as (conn, state, root, deadline):
+            self._gate(state)
+            policy = self._pending_inflight_policy(state, task_id, scope_id, operation_id)
+            outcome, artifact_id = self._verify_inflight_operation(
+                conn, state, root, task_id, policy, operation_id)
+            if outcome != "confirmed_unlinked":
+                raise AuthorityError("inflight_operation_unlink_not_verified")
+            policy["pending_operation_id"] = None
+            state["revision"] += 1
+            self._commit(conn, state)
+            return {"scope_id": scope_id, "operation_id": operation_id,
+                    "confirmed": True, "artifact_id": artifact_id}
+
+    def settle_inflight_operation(self, task_id, scope_id, operation_id, *,
+                                  settlement_review_id, acknowledge_uncertain=False):
+        """Explicit trusted-owner recovery with an independent review receipt.
+
+        This deliberately REVOKES all prior task scopes and increments revision
+        to fence an old approved plan. No producer RPC path exposes settlement.
+        Unknown physical effects are not attributed as successful removals.
+        """
+        _id(settlement_review_id)
+        if type(acknowledge_uncertain) is not bool or not acknowledge_uncertain:
+            raise AuthorityError("explicit_owner_incident_review_required")
+        with self._locked() as (conn, state, root, deadline):
+            self._gate(state)  # unresolved physical effect must be reconciled first
+            settlements = state.setdefault("inflight_settlements", {})
+            old = settlements.get(settlement_review_id)
+            if old is not None:
+                if (old.get("task_id"), old.get("scope_id"), old.get("operation_id")) != (
+                        task_id, scope_id, operation_id):
+                    raise AuthorityError("inflight_settlement_replay_changed")
+                return copy.deepcopy(old)
+            if len(settlements) >= 2048:
+                raise AuthorityError("inflight_settlement_capacity_review_required")
+            policy = self._pending_inflight_policy(state, task_id, scope_id, operation_id)
+            outcome, artifact_id = self._verify_inflight_operation(
+                conn, state, root, task_id, policy, operation_id)
+            for prior in state.get("inflight_policies", {}).values():
+                if prior["task_id"] == task_id:
+                    prior["revoked"] = True
+            policy["pending_operation_id"] = None
+            result = {"task_id": task_id, "scope_id": scope_id,
+                      "operation_id": operation_id,
+                      "artifact_id": artifact_id, "observed_outcome": outcome,
+                      "settlement_review_id": settlement_review_id,
+                      "deleted_bytes_claimed": None,
+                      "requires_new_scope_review": True}
+            settlements[settlement_review_id] = result
+            state["revision"] += 1
+            self._commit(conn, state)
+            return copy.deepcopy(result)
 
     @contextmanager
     def transaction(self, task_id, expected_revision=None, deadline=None):
@@ -809,9 +1272,9 @@ class ManagedAuthority:
             row = conn.execute("SELECT receipt FROM intents WHERE operation=? AND artifact=?", (_id(operation_id), _id(artifact_id))).fetchone()
             return _strict_json(row[0]) if row and row[0] else None
 
-    def operation_receipts(self, operation_id, plan_digest, approval_id, artifact_ids):
+    def operation_receipts(self, operation_id, plan_digest, approval_id, artifact_ids, *, deadline=None):
         _collection_id(operation_id)
-        with self._locked() as (conn, state, root, deadline):
+        with self._locked(deadline) as (conn, state, root, limit):
             row = conn.execute("SELECT body FROM approvals WHERE id=?", (approval_id,)).fetchone()
             if row is None:
                 raise AuthorityError("approval_missing")
@@ -869,6 +1332,10 @@ class ManagedAuthority:
                       "causality": "unknown", "at": _iso()}
             pending = conn.execute("SELECT COUNT(*) FROM intents WHERE outcome IN ('pending','unknown') AND NOT(operation=? AND artifact=?)", (operation_id, artifact_id)).fetchone()[0]
             state["recovery_required"] = bool(pending)
+            # An uncertain effect voids every prior automatic authorization;
+            # a new independent scope review is required even after reconcile.
+            for policy in state.get("inflight_policies", {}).values():
+                policy["revoked"] = True
             state["revision"] += 1
             self._commit(conn, state, [("UPDATE intents SET outcome=?,receipt=? WHERE operation=? AND artifact=?", (outcome, _json(result), operation_id, artifact_id))])
             return result
@@ -905,8 +1372,117 @@ class Fence:
             body = _strict_json(self.conn.execute("SELECT body FROM intents WHERE operation=? AND artifact=?", (prepared_intent.operation_id, prepared_intent.artifact_id)).fetchone()[0])
             if (prepared_intent.expected_identity != body["expected_identity"] or prepared_intent.store_id != body["store_id"] or prepared_intent.plan_digest != body["plan_digest"]):
                 raise AuthorityError("prepared_intent_changed")
+            # Last-moment effect-admission check: granting and preparing before
+            # expiry do not let unlink proceed AFTER independent owner consent
+            # expires or a scope becomes invalid.
+            grant_row = self.conn.execute("SELECT body FROM approvals WHERE id=?",
+                                          (body["approval_id"],)).fetchone()
+            if grant_row is None:
+                raise AuthorityError("prepared_intent_approval_missing")
+            grant = _strict_json(grant_row[0])
+            if grant.get("boot_id") != _boot_identity():
+                raise AuthorityError("approval_boot_identity_unverified")
+            if grant.get("scope_id") is not None:
+                policy = self.owner._reviewed_scope(self.state, self.task_id,
+                                                     grant["scope_id"])
+                if policy.get("pending_operation_id") != prepared_intent.operation_id:
+                    raise AuthorityError("inflight_effect_consent_expired")
+            # Every final unlink (including manually approved legacy exact
+            # plans) must still be inside grant expiry; enforce after slow
+            # registry/approval reads, with a *second* monotonic sample after
+            # reading wall time so consent expiry between samples refuses.
+            if _now() >= _seconds(grant["expires_at"]):
+                raise AuthorityError("inflight_effect_consent_expired")
+            issued, expiry = grant.get("monotonic_issued"), grant.get("monotonic_expires")
+            if (type(issued) not in (int, float) or type(expiry) not in (int, float)
+                    or issued >= expiry or not issued <= time.monotonic() < expiry):
+                # An approval predating the monotonic grant protocol is not
+                # trusted for a new unlink. The owner must issue a new plan.
+                raise AuthorityError("inflight_effect_consent_expired")
+            if grant.get("scope_id") is not None:
+                now = time.monotonic()
+                if (now < policy["monotonic_issued"]
+                        or now >= policy["monotonic_expires"]
+                        or _now() >= _seconds(policy["expires_at"])):
+                    raise AuthorityError("inflight_effect_consent_expired")
+                # Close the last wall-clock -> monotonic scheduling gap.
+                if time.monotonic() >= policy["monotonic_expires"]:
+                    raise AuthorityError("inflight_effect_consent_expired")
         if time.monotonic() >= self.deadline:
             raise AuthorityError("fence_inactive_or_expired")
+
+    def unlink_prepared(self, intent, name, observed):
+        """Last verified admission and the unlink syscall in one owner method.
+
+        A separate authorization check followed by more bookkeeping cannot
+        protect against TTL expiry during that bookkeeping. All slow checks
+        occur before this final, immediately adjacent admission. This is a
+        bounded broker-owned file, never arbitrary user or native cache data.
+        """
+        self.check(intent)
+        if not isinstance(observed, dict) or not isinstance(name, str) or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name):
+            raise AuthorityError("invalid_prepared_unlink_identity")
+        st = os.stat(name, dir_fd=self.root_fd, follow_symlinks=False)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or any((getattr(st, "st_" + key) if key not in ("mtime_ns", "ctime_ns")
+                        else getattr(st, "st_" + key)) != observed.get(key)
+                       for key in ("dev", "ino", "uid", "size", "mtime_ns", "ctime_ns"))):
+            raise AuthorityError("preunlink_file_identity_changed")
+        row = self.conn.execute(
+            "SELECT body FROM intents WHERE operation=? AND artifact=?",
+            (intent.operation_id, intent.artifact_id)).fetchone()
+        if row is None:
+            raise AuthorityError("prepared_intent_missing")
+        body = _strict_json(row[0])
+        item = self.state["artifacts"].get(intent.artifact_id)
+        if (item is None or item.get("retired") is not True or not item.get("pending")
+                or item.get("task_id") != self.task_id
+                or item.get("name") != name or body.get("name") != name
+                or body.get("artifact_id") != intent.artifact_id
+                or body.get("expected_identity") != intent.expected_identity
+                or any(observed.get(key) != intent.expected_identity[key]
+                       for key in IDENTITY_FIELDS)):
+            raise AuthorityError("prepared_unlink_target_mismatch")
+        grant_row = self.conn.execute("SELECT body FROM approvals WHERE id=?",
+                                      (body["approval_id"],)).fetchone()
+        if grant_row is None:
+            raise AuthorityError("prepared_unlink_approval_missing")
+        grant = _strict_json(grant_row[0])
+        issued, expiry = grant.get("monotonic_issued"), grant.get("monotonic_expires")
+        cissued, cexpiry = grant.get("continuous_issued"), grant.get("continuous_expires")
+        if (grant.get("boot_id") != _boot_identity()
+                or type(issued) not in (int, float)
+                or type(expiry) not in (int, float) or issued >= expiry
+                or type(cissued) not in (int, float)
+                or type(cexpiry) not in (int, float) or cissued >= cexpiry
+                or not cissued <= _continuous_time() < cexpiry):
+            raise AuthorityError("prepared_unlink_legacy_approval_refused")
+        max_deadline = min(self.deadline, expiry)
+        continuous_deadline = cexpiry
+        if grant.get("scope_id") is not None:
+            policy = self.owner._reviewed_scope(self.state, self.task_id, grant["scope_id"])
+            if policy.get("pending_operation_id") != intent.operation_id:
+                raise AuthorityError("inflight_effect_consent_expired")
+            max_deadline = min(max_deadline, policy["monotonic_expires"])
+            continuous_deadline = min(continuous_deadline, policy["continuous_expires"])
+        # UTC is evaluated before the final monotonic sample. The syscall is
+        # the next operation; no extraneous timestamps or I/O may intervene.
+        if _now() >= _seconds(grant["expires_at"]):
+            raise AuthorityError("inflight_effect_consent_expired")
+        if grant.get("scope_id") is not None and _now() >= _seconds(policy["expires_at"]):
+            raise AuthorityError("inflight_effect_consent_expired")
+        current = time.monotonic()
+        if current < issued or current >= max_deadline:
+            raise AuthorityError("inflight_effect_consent_expired")
+        if not cissued <= _continuous_time() < continuous_deadline:
+            raise AuthorityError("inflight_effect_consent_expired")
+        # Suspended-time-inclusive reads themselves can consume the last
+        # transaction budget. This SECOND monotonic sample is adjacent to
+        # the unlink: do not dispatch on an already-expired transaction.
+        if time.monotonic() >= max_deadline:
+            raise AuthorityError("inflight_effect_consent_expired")
+        os.unlink(name, dir_fd=self.root_fd)
 
     def prepare(self, operation_id, plan_digest, artifact_id, expected_identity, approval_id):
         self.check()
@@ -917,10 +1493,25 @@ class Fence:
         if not row:
             raise AuthorityError("approval_missing")
         grant = _strict_json(row[0])
+        now_mono = time.monotonic()
+        issued, expires_mono = grant.get("monotonic_issued"), grant.get("monotonic_expires")
+        cissued, cexpiry = grant.get("continuous_issued"), grant.get("continuous_expires")
         if (grant["store_id"] != self.state["store_id"] or grant["task_id"] != self.task_id or grant["plan_digest"] != plan_digest
                 or grant["operation_id"] != operation_id or grant["producer_generation"] != self.original_generation
-                or grant["revision"] != self.reviewed_revision or artifact_id not in grant["artifact_ids"] or _now() >= _seconds(grant["expires_at"])):
+                or grant["revision"] != self.reviewed_revision or artifact_id not in grant["artifact_ids"]
+                or grant.get("boot_id") != _boot_identity()
+                or type(issued) not in (float, int) or type(expires_mono) not in (float, int)
+                or not issued <= now_mono < expires_mono
+                or type(cissued) not in (float, int)
+                or type(cexpiry) not in (float, int)
+                or not cissued <= _continuous_time() < cexpiry
+                or _now() >= _seconds(grant["expires_at"])):
             raise AuthorityError("approval_binding_or_expiry")
+        if grant.get("scope_id") is not None:
+            # Scope may have expired or been revoked after the per-plan grant.
+            scope = self.owner._reviewed_scope(self.state, self.task_id, grant["scope_id"])
+            if len(grant["artifact_ids"]) != 1 or _seconds(grant["expires_at"]) > _seconds(scope["expires_at"]):
+                raise AuthorityError("reviewed_scope_expired_or_rebound")
         body = {"kind": "retirement", "store_id": self.state["store_id"], "task_id": self.task_id, "operation_id": _id(operation_id), "artifact_id": _id(artifact_id),
                 "plan_digest": plan_digest, "approval_id": approval_id, "expected_identity": expected_identity}
         payload_hash = _hash(body)
@@ -934,12 +1525,31 @@ class Fence:
         self.owner._gate(self.state)
         item = self.owner._item(self.state, artifact_id)
         task = self.state["tasks"][self.task_id]
-        if (item["task_id"] != self.task_id or item["class"] in schema.PROTECTED_CLASSES or not item["disposable"]
-                or task["status"] not in ("completed", "failed") or task["terminal_at"] is None):
+        terminal = task["status"] in ("completed", "failed") and task["terminal_at"] is not None
+        inflight = task["status"] == "active" and item.get("inflight_sealed_at") is not None
+        if inflight and self.state.get("inflight_scope_version") != 1:
+            raise AuthorityError("inflight_fresh_store_required")
+        if (item["task_id"] != self.task_id or item["class"] in schema.PROTECTED_CLASSES
+                or not item["disposable"] or not (terminal or inflight)):
             raise AuthorityError("artifact_or_task_not_eligible")
-        latest = max(_seconds(task["terminal_at"]), _seconds(item["last_write_at"]))
+        if grant.get("scope_id") is not None:
+            # Consume only the issuing attempt's in-memory permit. The
+            # durable owner-reviewed grant alone is NOT future delete authority.
+            self.owner._consume_auto_permit(grant, self.task_id, self.reviewed_revision)
+        latest = max(_seconds(task["terminal_at"] if terminal else item["inflight_sealed_at"]),
+                     _seconds(item["last_write_at"]))
         if _now() - latest < task["grace_seconds"]:
             raise AuthorityError("grace_not_elapsed")
+        if inflight:
+            # UTC may jump forward: the actual grace is measured by the
+            # suspend-inclusive kernel clock bound to the same boot.
+            sealed = item.get("inflight_sealed_continuous")
+            if (item.get("inflight_sealed_boot_id") != _boot_identity()
+                    or type(sealed) not in (int, float)
+                    or not math.isfinite(sealed)
+                    or not 0 <= sealed <= _continuous_time()
+                    or _continuous_time() - sealed < task["grace_seconds"]):
+                raise AuthorityError("grace_elapsed_time_unverified")
         if any(c["artifact_id"] == artifact_id for c in self.state["claims"].values()):
             raise AuthorityError("reference_or_lease_present")
         observed = os.stat(item["name"], dir_fd=self.root_fd, follow_symlinks=False)
@@ -949,7 +1559,10 @@ class Fence:
                 or _identity(observed) != expected_identity or expected_identity != {k: item[k] for k in IDENTITY_FIELDS}):
             raise AuthorityError("artifact_identity_changed")
         item.update(retired=True, pending=True)
-        task.update(generation=task["generation"] + 1, token_hash=None)
+        # Terminal task retirement keeps its existing token revocation contract.
+        # Active task retirement fences only this object; other work keeps running.
+        if terminal:
+            task.update(generation=task["generation"] + 1, token_hash=None)
         self.state["revision"] += 1
         self.state["recovery_required"] = True
         body.update(name=item["name"], cleanup_epoch=self.cleanup_epoch)
@@ -1063,6 +1676,13 @@ class AuthorityServer:
                     self.wfile.write((_json(response) + "\n").encode())
                 except OSError:
                     pass  # No effect replay after a disconnected client.
+                if response.get("ok") and outer.collector is not None and method in ("seal_disposable", "release"):
+                    # Constant-time event hint. The collector decides later,
+                    # independently under owner authority. Never block producer.
+                    try:
+                        outer.collector.notify()
+                    except Exception:
+                        pass
         class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             daemon_threads = False
             block_on_close = True
@@ -1202,6 +1822,14 @@ class ProducerClient:
 
     def release(self, claim_id):
         return self.request("release", {"claim_id": claim_id})
+
+    def seal_disposable(self, artifact_id, request_id=None):
+        """Release this broker-owned intermediate while the task stays active.
+
+        Only a current producer may seal; native owner review + exact lease
+        checks remain mandatory before any physical collection.
+        """
+        return self.request("seal_disposable", {"artifact_id": artifact_id}, request_id)
 
     def terminal(self, status="completed"):
         return self.request("terminal", {"status": status})

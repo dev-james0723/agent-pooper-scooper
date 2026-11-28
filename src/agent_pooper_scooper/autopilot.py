@@ -205,6 +205,101 @@ def status(state_dir):
         return _public(value)
 
 
+
+def _diagnostic(status, reason, *, empty=None, replacement=False, retention=None):
+    """Public metadata only; a diagnostic never authorizes a cleanup effect."""
+    return {"status": status, "reason": reason,
+            "empty_registry": empty,
+            "fresh_replacement_possible": replacement,
+            "cleanup_authorized": False,
+            "retention_seconds": retention}
+
+
+def diagnose(state_dir):
+    """Read-only owner diagnostic, with the same private-path and lock checks.
+
+    A matching inode plus changed device number is only a recovery hint, not
+    identity proof. Never adopt that registry or transfer its authority.
+    """
+    if not _MUTEX.acquire(timeout=0.5):
+        return _diagnostic("busy", "policy_busy")
+    parent = root = lock = runs = None
+    try:
+        parent, leaf = disk._open_parent(_physical_path(state_dir))
+        root = os.open(leaf, disk._DIR_FLAGS, dir_fd=parent)
+        _private(os.fstat(root), True)
+        lock = os.open("lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=root)
+        _private(os.fstat(lock))
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return _diagnostic("busy", "policy_busy")
+        runs = os.open("runs", disk._DIR_FLAGS, dir_fd=root)
+        _private(os.fstat(runs), True)
+        names = set()
+        with os.scandir(root) as entries:
+            for entry in entries:
+                names.add(entry.name)
+                if len(names) > 4:
+                    return _diagnostic("blocked", "unknown_policy_entries")
+        if names != {"marker.json", "state.json", "lock", "runs"}:
+            return _diagnostic("blocked", "incomplete_policy")
+        marker = _read(root, "marker.json")
+        roles = ("root", "runs", "lock")
+        if (type(marker) is not dict or set(marker) != {"schema", "schema_version", *roles}
+                or marker["schema"] != MARKER or type(marker["schema_version"]) is not int
+                or marker["schema_version"] != 1
+                or any(type(marker[k]) is not list or len(marker[k]) != 2
+                       or not all(_integer(n) for n in marker[k]) for k in roles)):
+            return _diagnostic("blocked", "invalid_marker")
+        data = _validate(_read(root, "state.json"))
+        with os.scandir(runs) as entries:
+            empty = not data["runs"] and next(entries, None) is None
+        current = {k: _identity(os.fstat(fd)) for k, fd in
+                   (("root", root), ("runs", runs), ("lock", lock))}
+        if all(marker[k] == current[k] for k in roles):
+            return _diagnostic("healthy", "identity_matches", empty=empty,
+                               retention=data["retention_seconds"])
+        old_devices = {marker[k][0] for k in roles}
+        new_devices = {current[k][0] for k in roles}
+        device_only = (len(old_devices) == len(new_devices) == 1
+                       and old_devices != new_devices
+                       and all(marker[k][1] == current[k][1] for k in roles))
+        if device_only and empty:
+            return _diagnostic("owner_recovery_required", "device_identity_changed_empty",
+                               empty=True, replacement=True,
+                               retention=data["retention_seconds"])
+        return _diagnostic("blocked", "identity_mismatch_reconciliation_required", empty=empty)
+    except (Exception, KeyboardInterrupt):
+        return _diagnostic("blocked", "private_state_unverified")
+    finally:
+        for fd in (runs, lock, root, parent):
+            if fd is not None:
+                os.close(fd)
+        _MUTEX.release()
+
+
+def prepare_empty_recovery(state_dir, replacement_state_dir):
+    """Create a separate disabled empty policy; do not modify the old policy.
+
+    The caller still has to verify the replacement and use the supported,
+    explicit owner enable/scheduler installation procedure.
+    """
+    old = _physical_path(state_dir)
+    new = _physical_path(replacement_state_dir)
+    if old == new or os.path.dirname(old) != os.path.dirname(new):
+        raise AutopilotError("separate sibling replacement required")
+    finding = diagnose(old)
+    if not finding["fresh_replacement_possible"]:
+        raise AutopilotError("empty recovery not verified")
+    value = initialize(new, retention_seconds=finding["retention_seconds"], enabled=False)
+    if value["enabled"] is not False or value["enrolled_runs"] != 0:
+        raise AutopilotError("replacement verification required")
+    return {"status": "replacement_prepared_disabled", "enabled": False,
+            "enrolled_runs": 0, "retention_seconds": value["retention_seconds"],
+            "cleanup_authorized": False, "scheduler_changed": False}
+
+
 def set_hold(state_dir, enrollment_id, hold=True):
     if type(hold) is not bool or not isinstance(enrollment_id, str) or not ID.fullmatch(enrollment_id):
         raise AutopilotError('invalid hold')

@@ -165,6 +165,50 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(commands[-1], ["/bin/launchctl", "print", domain + "/" + installer.LABEL])
         self.assertEqual(json.loads(Path(plan["paths"]["receipt"]).read_text())["service_status"], "registered")
 
+    def test_installed_version_ignores_unrelated_python_source(self):
+        # The new environment must report the installed wheel's version,
+        # not an unrelated source tree inherited from the calling process.
+        other = self.base / "unrelated-source"
+        package = other / "agent_pooper_scooper"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("")
+        (package / "cli.py").write_text("def main():\n    print('aps 9.9.9')\n")
+        plan = self.plan(no_start=True)
+        with mock.patch.dict(os.environ, {"PYTHONPATH": str(other)}):
+            result = installer.install(plan, platform="darwin")
+        self.assertEqual(result["status"], "installed-not-started")
+        self.assertTrue((package / "cli.py").exists())
+
+    def test_venv_bootstrap_is_isolated_and_bounded(self):
+        plan = self.plan(no_start=True)
+        calls = []
+
+        class Builder:
+            def create(self, destination):
+                bindir = Path(destination) / "bin"
+                bindir.mkdir()
+                (bindir / "aps").write_text("fixture installed entrypoint")
+
+        def runner(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, stdout="aps 0.1.0a1" if argv[-1] == "--version" else "", stderr="")
+
+        with mock.patch.object(installer.venv, "EnvBuilder", return_value=Builder()) as builder, mock.patch.dict(
+            os.environ, {"PYTHONINSPECT": "1", "PYTHONPATH": str(self.base / "unrelated"), "PYTHONHOME": str(self.base / "other-home")}
+        ):
+            result = installer.install(plan, platform="darwin", runner=runner)
+        self.assertEqual(result["status"], "installed-not-started")
+        builder.assert_called_once_with(with_pip=False, symlinks=False)
+        boot, settings = calls[0]
+        self.assertEqual(boot[1:], ["-I", "-m", "ensurepip", "--upgrade", "--default-pip"])
+        self.assertEqual(settings["stdin"], subprocess.DEVNULL)
+        self.assertEqual(settings["timeout"], 180)
+        self.assertTrue(settings["capture_output"])
+        for key in ("PYTHONINSPECT", "PYTHONPATH", "PYTHONHOME", "__PYVENV_LAUNCHER__"):
+            self.assertNotIn(key, settings["env"])
+        self.assertIn("--no-index", calls[1][0])
+        self.assertIn("--no-deps", calls[1][0])
+
     def test_first_install_fresh_fixture_offline_preserves_native_data(self):
         sentinel = self.home / "resumable-session.jsonl"
         sentinel.write_bytes(b"preserve original bytes")
@@ -195,9 +239,10 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(configuration["RunAtLoad"])
         self.assertEqual(configuration["StandardOutPath"], "/dev/null")
         self.assertEqual(json.loads(paths["receipt"].read_text())["status"], "installed-not-started")
-        self.assertIn("--no-index", commands[0])
-        self.assertIn("--no-deps", commands[0])
-        self.assertIn("--isolated", commands[0])
+        self.assertEqual(commands[0][1:], ["-I", "-m", "ensurepip", "--upgrade", "--default-pip"])
+        self.assertIn("--no-index", commands[1])
+        self.assertIn("--no-deps", commands[1])
+        self.assertIn("--isolated", commands[1])
         self.assertFalse(paths["state_dir"].exists(), "monitor owns its state initialization")
         with self.assertRaises(installer.InstallError):
             installer.install(plan, platform="darwin", runner=runner)

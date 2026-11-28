@@ -12,7 +12,7 @@ import re
 import stat
 import time
 
-from . import disk, executor_platform, planner, schema
+from . import authority as broker_authority, disk, executor_platform, planner, schema
 
 MAX_BATCH = 64
 MAX_ENTRIES = 1024
@@ -138,10 +138,27 @@ _UNMATERIALIZED = schema._Object({**_ARTIFACT_CORE, "retired": schema._Const(Tru
 
 class _RegisteredArtifact:
     def check(self, value, where):
-        if (isinstance(value, dict) and value.get("retired") is True
-                and not set(value).intersection((*_REGISTERED_IDENTITY, "allocated_bytes"))):
-            return _UNMATERIALIZED.check(value, where)
-        return _MATERIALIZED.check(value, where)
+        if not isinstance(value, dict):
+            return ["managed artifact is not a mapping"]
+        # Backward-compatible optional in-flight seal; old broker stores never
+        # need migration, and a string-only timestamp is still validated.
+        obj = dict(value)
+        sealed = obj.pop("inflight_sealed_at", None)
+        boot = obj.pop("inflight_sealed_boot_id", None)
+        continuous = obj.pop("inflight_sealed_continuous", None)
+        if "inflight_sealed_at" in value and schema._Timestamp().check(sealed, where):
+            return ["invalid in-flight seal timestamp"]
+        if "inflight_sealed_boot_id" in value and (
+                not isinstance(boot, str) or not 1 <= len(boot) <= 128):
+            return ["invalid in-flight seal boot identity"]
+        if "inflight_sealed_continuous" in value and (
+                type(continuous) not in (int, float) or not math.isfinite(continuous)
+                or continuous < 0):
+            return ["invalid in-flight seal elapsed timestamp"]
+        if (obj.get("retired") is True
+                and not set(obj).intersection((*_REGISTERED_IDENTITY, "allocated_bytes"))):
+            return _UNMATERIALIZED.check(obj, where)
+        return _MATERIALIZED.check(obj, where)
 
 
 _ARTIFACT = _RegisteredArtifact()
@@ -163,7 +180,7 @@ _SNAPSHOT = schema._Object({
     "pending_operations": schema._Array(_PENDING, MAX_ENTRIES),
 })
 _REASONS = ("protected_or_not_disposable", "retired", "task_not_terminal", "clock_unverified",
-            "grace_period", "reference_present", "lease_present")
+            "grace_period", "reference_present", "lease_present", "artifact_not_sealed")
 _DECISION = schema._Object({"artifact_id": _ID, "decision": schema._Enum(("KEEP", "WOULD_REMOVE")),
                             "reasons": schema._Array(schema._Enum(_REASONS), len(_REASONS)),
                             "identity": _NullOr(_IDENTITY), "apparent_bytes": _N, "allocated_bytes": _N})
@@ -286,16 +303,36 @@ def _make_plan(fence, *, artifact_ids=None, now=None):
             reasons.append("protected_or_not_disposable")
         if item["retired"]:
             reasons.append("retired")
-        if terminal is None or state["task_status"] not in ("completed", "failed"):
+        is_terminal = terminal is not None and state["task_status"] in ("completed", "failed")
+        sealed = schema.parse_timestamp(item.get("inflight_sealed_at"))
+        is_inflight = state["task_status"] == "active" and sealed is not None
+        if not (is_terminal or is_inflight):
             reasons.append("task_not_terminal")
+            if state["task_status"] == "active" and sealed is None:
+                reasons.append("artifact_not_sealed")
         else:
-            clocks = [terminal, schema.parse_timestamp(item["created_at"]), schema.parse_timestamp(item["last_write_at"])]
+            clocks = [terminal if is_terminal else sealed, schema.parse_timestamp(item["created_at"]),
+                      schema.parse_timestamp(item["last_write_at"])]
             if observed:
                 clocks += [datetime.fromtimestamp(observed[key] / 1e9, timezone.utc) for key in ("mtime_ns", "ctime_ns")]
             if max(clocks) > now:
                 reasons.append("clock_unverified")
             elif (now - max(clocks)).total_seconds() < state["grace_seconds"]:
                 reasons.append("grace_period")
+            if is_inflight:
+                sealed_time = item.get("inflight_sealed_continuous")
+                try:
+                    valid_stamp = (item.get("inflight_sealed_boot_id") ==
+                                   broker_authority._boot_identity()
+                                   and type(sealed_time) in (int, float)
+                                   and math.isfinite(sealed_time))
+                    elapsed = broker_authority._continuous_time() - sealed_time if valid_stamp else -1
+                except broker_authority.AuthorityError:
+                    elapsed = -1
+                if elapsed < 0:
+                    reasons.append("clock_unverified")
+                elif elapsed < state["grace_seconds"]:
+                    reasons.append("grace_period")
         if any(c["artifact_id"] == ident for c in state["references"]):
             reasons.append("reference_present")
         if any(c["artifact_id"] == ident for c in state["leases"]):
@@ -363,16 +400,26 @@ def _collection_operation(operation_id):
     return operation_id
 
 
-def approve_plan(authority, plan, operation_id, *, ttl_seconds=30, deadline_seconds=15):
+def approve_plan(authority, plan, operation_id, *, ttl_seconds=30, deadline_seconds=15,
+                 scope_id=None, deadline_at=None):
     _collection_operation(operation_id)
     owner = _owner(authority)
     _validate_plan(plan, now=datetime.now(timezone.utc))
     if not plan["candidate"]["artifact_ids"]:
         raise ExecutionRefused("managed plan has no eligible objects")
-    with owner.transaction(plan["task_id"], expected_revision=plan["revision"], deadline=_deadline(deadline_seconds)) as fence:
+    deadline = _deadline(deadline_seconds)
+    if deadline_at is not None:
+        if (isinstance(deadline_at, bool) or not isinstance(deadline_at, (int, float))
+                or not math.isfinite(deadline_at) or deadline_at <= time.monotonic()):
+            raise ExecutionRefused("absolute approval deadline expired")
+        deadline = min(deadline, deadline_at)
+    with owner.transaction(plan["task_id"], expected_revision=plan["revision"], deadline=deadline) as fence:
         _fresh(fence, plan)
+    if time.monotonic() >= deadline:
+        raise ExecutionRefused("absolute approval deadline expired")
     return owner.approve(plan["task_id"], plan["plan_digest"], plan["candidate"]["artifact_ids"],
-                         plan["revision"], operation_id, ttl_seconds=ttl_seconds)
+                         plan["revision"], operation_id, ttl_seconds=ttl_seconds,
+                         scope_id=scope_id, deadline=deadline)
 
 
 def _result(plan, status, *, dry_run, receipts=(), prior=(), pending=()):
@@ -394,8 +441,12 @@ def _effect_receipt(plan, operation_id, artifact_id, identity, outcome, **extra)
             "removed_bytes": None, "allocated_bytes": None, "at": schema.format_timestamp(), **extra}
 
 
-def _collect(authority, plan, *, execute, approval_id, operation_id, deadline_seconds):
+def _collect(authority, plan, *, execute, approval_id, operation_id, deadline_seconds, deadline_at=None):
     owner = _owner(authority)
+    if deadline_at is not None:
+        if (isinstance(deadline_at, bool) or not isinstance(deadline_at, (float, int))
+                or not math.isfinite(deadline_at) or deadline_at <= time.monotonic()):
+            raise ExecutionRefused("absolute cycle deadline expired")
     if type(execute) is not bool:
         raise ExecutionRefused("execute must be an explicit boolean")
     _validate_plan(plan)
@@ -404,11 +455,19 @@ def _collect(authority, plan, *, execute, approval_id, operation_id, deadline_se
         _collection_operation(operation_id)
         if not ids or _ID.check(approval_id, "approval") or _ID.check(operation_id, "operation"):
             raise ExecutionRefused("execution requires a reviewed nonempty plan, owner approval and operation ID")
-        prior = owner.operation_receipts(operation_id, plan["plan_digest"], approval_id, ids)
+        prior = owner.operation_receipts(operation_id, plan["plan_digest"], approval_id, ids,
+                                         deadline=deadline_at)
+        if deadline_at is not None and time.monotonic() >= deadline_at:
+            raise ExecutionRefused("absolute cycle deadline expired")
         if prior is not None:
             return _result(plan, "IDEMPOTENT_REPLAY", dry_run=False, prior=prior)
     receipts = []
-    with owner.transaction(plan["task_id"], expected_revision=plan["revision"], deadline=_deadline(deadline_seconds)) as fence:
+    transaction_deadline = _deadline(deadline_seconds)
+    if deadline_at is not None:
+        transaction_deadline = min(transaction_deadline, deadline_at)
+    if transaction_deadline <= time.monotonic():
+        raise ExecutionRefused("absolute cycle deadline expired")
+    with owner.transaction(plan["task_id"], expected_revision=plan["revision"], deadline=transaction_deadline) as fence:
         state, _, native = _fresh(fence, plan)
         if not execute:
             return _result(plan, "DRY_RUN", dry_run=True)
@@ -438,10 +497,10 @@ def _collect(authority, plan, *, execute, approval_id, operation_id, deadline_se
                     # Metadata/SQLite observations can outlast the earlier
                     # check. Revalidate after them and sample the clock again
                     # after check's own I/O, immediately before dispatch.
-                    fence.check(intent)
-                    if time.monotonic() >= fence.deadline:
-                        raise ExecutionRefused("managed effect deadline expired")
-                    os.unlink(item["name"], dir_fd=fence.root_fd)
+                    # Physical unlink and its final exact consent admission
+                    # now share one trusted owner method; no intervening
+                    # clock sampling/IO can occur after the final check.
+                    fence.unlink_prepared(intent, item["name"], info)
                     try:
                         os.stat(item["name"], dir_fd=fence.root_fd, follow_symlinks=False)
                     except FileNotFoundError:
@@ -481,7 +540,7 @@ def _collect(authority, plan, *, execute, approval_id, operation_id, deadline_se
 
 
 def collect(authority, plan, *, execute=False, approval_id=None, operation_id=None,
-            deadline_seconds=15, public=False):
+            deadline_seconds=15, deadline_at=None, public=False):
     """Collect only approved broker-owned objects under the live shared fence.
 
     Default is dry-run. The managed protocol excludes unmediated filesystem or
@@ -489,7 +548,8 @@ def collect(authority, plan, *, execute=False, approval_id=None, operation_id=No
     """
     try:
         data = _collect(authority, plan, execute=execute, approval_id=approval_id,
-                        operation_id=operation_id, deadline_seconds=deadline_seconds)
+                        operation_id=operation_id, deadline_seconds=deadline_seconds,
+                        deadline_at=deadline_at)
         return _display(data) if public else data
     except Exception:
         if not public:
