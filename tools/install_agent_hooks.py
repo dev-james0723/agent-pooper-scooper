@@ -25,6 +25,21 @@ MODULE = 'agent_pooper_scooper.agent_hook'
 MAX_CONFIG = 512 * 1024
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
+PROVIDER_JUALM_EVENTS = {
+    'claude': {
+        'supported': ('SessionStart', 'PostToolUse', 'SubagentStop', 'Stop', 'SessionEnd'),
+        'wrapper_required': (),
+    },
+    'codex': {
+        'supported': ('SessionStart', 'PostToolUse', 'Stop'),
+        'wrapper_required': ('SubagentStop', 'SessionEnd'),
+    },
+    'gemini': {
+        'supported': ('SessionStart', 'AfterTool', 'AfterAgent'),
+        'wrapper_required': ('SubagentStop', 'SessionEnd'),
+    },
+}
+
 
 def _unique(pairs):
     result = {}
@@ -69,6 +84,55 @@ def merged_settings(value, provider, python):
             if MODULE in str(handler.get('command', '')):
                 raise ValueError('different APS hook already configured; review before replacement')
     sessions.append(definition)
+    return value
+
+
+def merged_jualm_settings(value, provider, python, state_dir):
+    if provider not in PROVIDERS or type(value) is not dict:
+        raise ValueError('supported provider and settings object required')
+    if not os.path.isabs(python) or '\n' in python or '\0' in python:
+        raise ValueError('absolute interpreter required')
+    if not isinstance(state_dir, str) or not os.path.isabs(state_dir) or '\n' in state_dir or '\0' in state_dir:
+        raise ValueError('absolute JUALM state directory required')
+    value = copy.deepcopy(value)
+    hooks = value.setdefault('hooks', {})
+    if type(hooks) is not dict:
+        raise ValueError('invalid hooks configuration')
+
+    cmd = shlex.join([python, '-I', '-B', '-m', MODULE, '--provider', provider, '--state-dir', state_dir])
+    timeout_val = 5000 if provider == 'gemini' else 5
+
+    for event_name in PROVIDER_JUALM_EVENTS[provider]['supported']:
+        groups = hooks.setdefault(event_name, [])
+        if type(groups) is not list:
+            raise ValueError('invalid hook event group')
+        cleaned = []
+        for grp in groups:
+            if type(grp) is not dict or type(grp.get('hooks')) is not list:
+                raise ValueError('invalid existing hook entry')
+            kept_handlers = [
+                h for h in grp['hooks']
+                if type(h) is dict and MODULE not in str(h.get('command', ''))
+            ]
+            if len(kept_handlers) != len([h for h in grp['hooks'] if type(h) is dict]):
+                if kept_handlers:
+                    new_grp = copy.deepcopy(grp)
+                    new_grp['hooks'] = kept_handlers
+                    cleaned.append(new_grp)
+            else:
+                if any(type(h) is not dict for h in grp['hooks']):
+                    raise ValueError('invalid existing hook handler')
+                cleaned.append(grp)
+        handler = {'type': 'command', 'command': cmd, 'timeout': timeout_val}
+        if provider == 'gemini':
+            handler['name'] = 'aps-jualm-lifecycle'
+        entry = {'hooks': [handler]}
+        if event_name == 'SessionStart' and provider != 'gemini':
+            entry['matcher'] = '^(startup|resume|clear|compact|fork)$'
+        elif event_name == 'AfterTool' and provider == 'gemini':
+            entry['matcher'] = '*'
+        cleaned.append(entry)
+        hooks[event_name] = cleaned
     return value
 
 
@@ -137,7 +201,7 @@ def _backups(home):
         raise
 
 
-def install(home, provider, python, dry_run=False):
+def install(home, provider, python, dry_run=False, *, state_dir=None):
     if provider not in PROVIDERS or type(dry_run) is not bool:
         raise ValueError('supported provider required')
     home = Path(home)
@@ -151,10 +215,16 @@ def install(home, provider, python, dry_run=False):
     try:
         before, identity = _read(parent, filename)
         value = {} if before is None else _parse(before)
-        proposed = merged_settings(value, provider, python)
+        if state_dir is not None:
+            proposed = merged_jualm_settings(value, provider, python, os.path.abspath(state_dir))
+        else:
+            proposed = merged_settings(value, provider, python)
         result = {'provider': provider, 'status': 'planned' if dry_run else 'configured',
                   'runtime_verified': False, 'trust_review_required': provider == 'codex',
                   'backup_name': None}
+        if state_dir is not None:
+            result['supported_hooks'] = list(PROVIDER_JUALM_EVENTS[provider]['supported'])
+            result['wrapper_required_events'] = list(PROVIDER_JUALM_EVENTS[provider]['wrapper_required'])
         if proposed == value:
             result['status'] = 'unchanged'
             return result
@@ -203,10 +273,11 @@ def main(argv=None):
     parser.add_argument('--provider', choices=tuple(PROVIDERS), required=True)
     parser.add_argument('--python', required=True)
     parser.add_argument('--home', default=os.fspath(Path.home()))
+    parser.add_argument('--state-dir', help='JUALM broker state dir to configure full JUALM lifecycle hooks')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args(argv)
     try:
-        result = install(args.home, args.provider, args.python, args.dry_run)
+        result = install(args.home, args.provider, args.python, args.dry_run, state_dir=args.state_dir)
     except Exception:
         print('APS hook configuration refused; inspect settings and private backups. No permission or trust override was applied.', file=sys.stderr)
         return 1

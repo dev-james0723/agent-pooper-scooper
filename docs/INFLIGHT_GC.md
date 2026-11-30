@@ -179,10 +179,27 @@ collector attempt. Restart, replay, incomplete approval and another owner
 instance lose the permit; the durable pending-operation gate still
 requires independent owner review and settlement before later work.
 
-The in-flight collector uses **two-phase startup**: `start()` allocates a
-worker behind a closed admission barrier. A trusted host MUST activate the one-shot admission handle returned by
-`start()` (for example, `collector.start().activate()`). A handle from a
-closed or replaced worker cannot activate another worker. A startup
-interruption cannot admit an early cycle; `close()` releases the waiting
-worker only for shutdown. This candidate API is not installed to production
-or native AC/Codex/Claude hooks.
+## JUALM v1.0 Universal Artifact Lifecycle Broker (`aps jualm`, 0.3.0)
+
+In addition to the closed opaque `.blob` store above, `0.3.0` provides the
+Universal Artifact Lifecycle Management (`jualm`) module for explicitly granted,
+canary-verified per-task scratch roots:
+
+- **Three layers:** (1) source prevention (`allocate-scratch` preferring verified
+  external volumes, byte budgets, and `browser-context` isolating downloads and
+  captures outside user `Downloads`), (2) active in-flight lifecycle collection
+  (`register`, `write_open`, `seal`, `reader_acquire`, `heartbeat`, `release`,
+  `future_ref_add`, `pin`, `checkpoint_verified`, `subagent_stop`,
+  `session_stop`, `session_end`, `crash`, `resume`) with descriptor-relative
+  `O_NOFOLLOW` fenced unlinks while sessions remain active, and (3) continuous
+  background maintenance integrated into `aps autopilot tick` (`5m` bounded
+  sweep, `30m` orphan/expired-lease reconciliation, `24h` audit compaction, and
+  configurable `500 GB` + `25 GB` hysteresis pressure admission).
+- **Discovery-only legacy classification:** vendors MIT `agent-cleanup`
+  (`8f8d610937d0af4d603cfb589470fc48b59fc5bc`) strictly as a read-only candidate
+  classifier (`aps jualm legacy-scan`), disabling `apply`, `--force`, `--remote`,
+  cache pruning, and trash mutations.
+- **Accountability and POD B compatibility:** emits deduplicated same-thread
+  `cleanup_receipt` outbox entries separating logical, allocated, and volume
+  free-space delta bytes, and exports path-free UID-isolated POD B envelopes
+  (`export-pod-b`).

@@ -238,8 +238,9 @@ def build_parser():
     host_cli.add_commands(commands)
     monitor.add_commands(commands)
     run_cli.add_commands(commands)
-    from . import autopilot_cli
+    from . import autopilot_cli, jualm_cli
     autopilot_cli.add_commands(commands)
+    jualm_cli.add_commands(commands)
     return parser
 
 

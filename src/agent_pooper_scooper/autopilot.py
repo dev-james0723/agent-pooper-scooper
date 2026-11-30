@@ -300,6 +300,30 @@ def prepare_empty_recovery(state_dir, replacement_state_dir):
             "cleanup_authorized": False, "scheduler_changed": False}
 
 
+def cutover_empty_recovery(state_dir, archive_dir, *, enable=False):
+    """Preserve an empty device-rotated policy directory and cut over atomically to a fresh state."""
+    if type(enable) is not bool:
+        raise AutopilotError("explicit enable boolean required")
+    old = _physical_path(state_dir)
+    arch = _physical_path(archive_dir)
+    if old == arch or os.path.dirname(old) != os.path.dirname(arch):
+        raise AutopilotError("separate sibling archive required")
+    if os.path.lexists(arch):
+        raise AutopilotError("archive destination exists")
+    stage = old + ".recovery-stage-" + uuid.uuid4().hex[:12]
+    prep = prepare_empty_recovery(old, stage)
+    os.rename(old, arch)
+    os.rename(stage, old)
+    if enable:
+        set_enabled(old, True)
+    return {
+        "status": "cutover_completed",
+        "enabled": enable,
+        "enrolled_runs": 0,
+        "retention_seconds": prep["retention_seconds"],
+    }
+
+
 def set_hold(state_dir, enrollment_id, hold=True):
     if type(hold) is not bool or not isinstance(enrollment_id, str) or not ID.fullmatch(enrollment_id):
         raise AutopilotError('invalid hold')
@@ -406,6 +430,15 @@ def tick(state_dir):
                 skip('refused_or_uncertain')
         data['last_tick'] = int(time.time())
         _save(fd, data)
+        enabled_now = bool(data['enabled'])
         result = _public(data)
         result.update(new_removed=new, candidate=candidate, skipped=skipped, discovery=discovery)
-        return result
+    if enabled_now:
+        sibling_jualm = os.path.join(os.path.dirname(_physical_path(state_dir)), 'jualm')
+        if os.path.isfile(os.path.join(sibling_jualm, 'jualm.sqlite3')):
+            try:
+                from . import jualm
+                result['jualm'] = jualm.JualmBroker(sibling_jualm).run_background_maintenance()
+            except Exception:
+                result['jualm'] = {'status': 'error_fail_closed'}
+    return result
