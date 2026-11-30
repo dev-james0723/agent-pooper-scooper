@@ -21,6 +21,7 @@ import uuid
 
 PROVIDERS = {'codex': ('.codex', 'hooks.json'), 'claude': ('.claude', 'settings.json'),
              'gemini': ('.gemini', 'settings.json')}
+ANTIGRAVITY_PLUGIN_REL = ('.gemini', 'config', 'plugins', 'aps-jualm-lifecycle')
 MODULE = 'agent_pooper_scooper.agent_hook'
 MAX_CONFIG = 512 * 1024
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -36,6 +37,10 @@ PROVIDER_JUALM_EVENTS = {
     },
     'gemini': {
         'supported': ('SessionStart', 'AfterTool', 'AfterAgent'),
+        'wrapper_required': ('SubagentStop', 'SessionEnd'),
+    },
+    'antigravity': {
+        'supported': ('SessionStart', 'PreInvocation', 'PostToolUse', 'PostInvocation', 'Stop'),
         'wrapper_required': ('SubagentStop', 'SessionEnd'),
     },
 }
@@ -201,14 +206,101 @@ def _backups(home):
         raise
 
 
+def _install_antigravity_plugin(home, python, state_dir, dry_run=False):
+    if not isinstance(state_dir, str) or not os.path.isabs(state_dir) or '\n' in state_dir or '\0' in state_dir:
+        raise ValueError('absolute JUALM state directory required for antigravity plugin')
+    state_dir = os.path.abspath(state_dir)
+    base_cmd = [python, '-I', '-B', '-m', MODULE, '--provider', 'antigravity', '--state-dir', state_dir]
+
+    def hcmd(ev):
+        return shlex.join(base_cmd + ['--event', ev])
+
+    plugin_manifest = {
+        'name': 'aps-jualm-lifecycle',
+        'displayName': 'APS JUALM Lifecycle & Real-Time GC Receipts',
+        'version': '0.3.0',
+        'description': 'Non-blocking JUALM v1.0 scratch allocation, async in-flight collection, and inline real-time GC receipt injection for Antigravity.',
+    }
+    hooks_doc = {
+        'aps-jualm-lifecycle': {
+            'SessionStart': [{'type': 'command', 'command': hcmd('SessionStart'), 'timeout': 5}],
+            'PreInvocation': [{'type': 'command', 'command': hcmd('PreInvocation'), 'timeout': 5}],
+            'PostToolUse': [
+                {
+                    'matcher': '*',
+                    'hooks': [{'type': 'command', 'command': hcmd('PostToolUse'), 'timeout': 5}],
+                }
+            ],
+            'PostInvocation': [{'type': 'command', 'command': hcmd('PostInvocation'), 'timeout': 5}],
+            'Stop': [{'type': 'command', 'command': hcmd('Stop'), 'timeout': 5}],
+        }
+    }
+    raw_plugin = (json.dumps(plugin_manifest, indent=2, ensure_ascii=True) + '\n').encode('utf-8')
+    raw_hooks = (json.dumps(hooks_doc, indent=2, ensure_ascii=True) + '\n').encode('utf-8')
+
+    result = {
+        'provider': 'antigravity',
+        'status': 'planned' if dry_run else 'configured',
+        'runtime_verified': False,
+        'trust_review_required': False,
+        'backup_name': None,
+        'supported_hooks': list(PROVIDER_JUALM_EVENTS['antigravity']['supported']),
+        'wrapper_required_events': list(PROVIDER_JUALM_EVENTS['antigravity']['wrapper_required']),
+    }
+    if dry_run:
+        return result
+
+    cur = _open_directory(home / '.gemini')
+    try:
+        for seg in ('config', 'plugins', 'aps-jualm-lifecycle'):
+            try:
+                os.mkdir(seg, 0o755, dir_fd=cur)
+                os.fsync(cur)
+            except FileExistsError:
+                pass
+            nxt = os.open(seg, DIR_FLAGS, dir_fd=cur)
+            info = os.fstat(nxt)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o022:
+                os.close(nxt)
+                raise ValueError('unsafe antigravity plugin directory')
+            os.close(cur)
+            cur = nxt
+        before_hooks, _ = _read(cur, 'hooks.json')
+        before_plug, _ = _read(cur, 'plugin.json')
+        if before_hooks == raw_hooks and before_plug == raw_plugin:
+            result['status'] = 'unchanged'
+            result['configuration_sha256'] = hashlib.sha256(raw_hooks).hexdigest()
+            return result
+        if before_hooks is not None:
+            bdir = _backups(home)
+            try:
+                bname = 'antigravity-' + uuid.uuid4().hex + '.json'
+                _new_file(bdir, bname, before_hooks)
+                result['backup_name'] = bname
+            finally:
+                os.close(bdir)
+        for fname, payload in (('plugin.json', raw_plugin), ('hooks.json', raw_hooks)):
+            stage = '.aps-ag-' + uuid.uuid4().hex + '.json'
+            _new_file(cur, stage, payload)
+            os.chmod(stage, 0o644, dir_fd=cur, follow_symlinks=False)
+            os.replace(stage, fname, src_dir_fd=cur, dst_dir_fd=cur)
+        os.fsync(cur)
+        result['configuration_sha256'] = hashlib.sha256(raw_hooks).hexdigest()
+        return result
+    finally:
+        os.close(cur)
+
+
 def install(home, provider, python, dry_run=False, *, state_dir=None):
-    if provider not in PROVIDERS or type(dry_run) is not bool:
+    if (provider not in PROVIDERS and provider != 'antigravity') or type(dry_run) is not bool:
         raise ValueError('supported provider required')
     home = Path(home)
     # Keep the venv path intact: resolving a Python symlink could lose its venv.
     python = os.path.abspath(python)
     if not os.path.isfile(python) or not os.access(python, os.X_OK):
         raise ValueError('existing executable Python required')
+    if provider == 'antigravity':
+        return _install_antigravity_plugin(home, python, state_dir, dry_run=dry_run)
     directory, filename = PROVIDERS[provider]
     parent = _open_directory(home / directory)
     backup = lock = None
@@ -270,7 +362,7 @@ def install(home, provider, python, dry_run=False, *, state_dir=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('--provider', choices=tuple(PROVIDERS), required=True)
+    parser.add_argument('--provider', choices=tuple(PROVIDERS) + ('antigravity',), required=True)
     parser.add_argument('--python', required=True)
     parser.add_argument('--home', default=os.fspath(Path.home()))
     parser.add_argument('--state-dir', help='JUALM broker state dir to configure full JUALM lifecycle hooks')

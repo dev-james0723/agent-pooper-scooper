@@ -80,6 +80,7 @@ def handle_hook_event(
     *,
     provider: str,
     state_dir: str,
+    event_override: str | None = None,
     spawn_background: bool = True,
 ) -> dict:
     """Non-blocking JUALM hook handler; never deletes files synchronously inside the hook."""
@@ -87,8 +88,14 @@ def handle_hook_event(
         return {}
     from . import jualm
 
-    event_name = value.get("hook_event_name") or value.get("event") or ""
-    raw_sid = value.get("session_id") or value.get("conversation_id")
+    event_name = (
+        event_override
+        or value.get("hook_event_name")
+        or value.get("hookEventName")
+        or value.get("event")
+        or ""
+    )
+    raw_sid = value.get("session_id") or value.get("conversation_id") or value.get("conversationId")
     session_id = _safe_session_id(raw_sid, provider)
     task_id = f"task-{session_id}"
     producer_id = f"{provider}-agent"
@@ -107,6 +114,21 @@ def handle_hook_event(
             return [item["formatted_text"] for item in pending]
         except Exception:
             return []
+
+    def _antigravity_inject_steps(messages: list[str], *, include_guide: bool = False) -> dict:
+        steps = []
+        if include_guide:
+            steps.append({"systemMessage": {"systemMessage": JUALM_GUIDE_TEMPLATE}})
+        for msg in messages:
+            steps.append(
+                {
+                    "systemMessage": {
+                        "systemMessage": msg,
+                        "metadata": {"user_markdown": f"```text\n{msg}\n```"},
+                    }
+                }
+            )
+        return {"injectSteps": steps} if steps else {}
 
     if event_name == "SessionStart":
         source = value.get("source") or "startup"
@@ -136,6 +158,8 @@ def handle_hook_event(
                     _spawn_detached_drain(state_dir)
         except Exception:
             pass
+        if provider == "antigravity":
+            return _antigravity_inject_steps(outbox_msgs, include_guide=True)
         text = JUALM_GUIDE_TEMPLATE
         if outbox_msgs:
             text = text + "\n" + "\n".join(outbox_msgs)
@@ -143,6 +167,9 @@ def handle_hook_event(
         if provider != "gemini":
             specific["hookEventName"] = "SessionStart"
         return {"hookSpecificOutput": specific}
+
+    if provider == "antigravity" and event_name in ("PreInvocation", "PostInvocation"):
+        return _antigravity_inject_steps(_drain_pending_outbox(), include_guide=False)
 
     mapped_kind = {
         "PostToolUse": "post_tool",
@@ -156,8 +183,10 @@ def handle_hook_event(
     if mapped_kind is None:
         return {}
 
-    # Never drain outbox on SessionEnd because post-termination stdout is not rendered in-thread.
-    outbox_msgs = _drain_pending_outbox() if mapped_kind != "session_end" else []
+    # Antigravity PostToolUse/Stop expect {} / {"decision":"allow"} and push receipts via Pre/PostInvocation;
+    # SessionEnd runs post-termination where stdout is not rendered in-thread.
+    can_render_inline = mapped_kind != "session_end" and provider != "antigravity"
+    outbox_msgs = _drain_pending_outbox() if can_render_inline else []
 
     broker.enqueue_hook_event(
         {
@@ -172,6 +201,8 @@ def handle_hook_event(
     if spawn_background:
         _spawn_detached_drain(state_dir)
 
+    if provider == "antigravity":
+        return {"decision": "allow"} if event_name == "Stop" else {}
     if outbox_msgs:
         return {"systemMessage": "\n".join(outbox_msgs)}
     return {}
@@ -257,11 +288,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--provider", required=True, choices=("codex", "claude", "gemini", "antigravity"))
     parser.add_argument("--state-dir", help="JUALM broker state directory; enables active JUALM lifecycle mode")
+    parser.add_argument("--event", help="Explicit hook event name for plugin hosts such as Antigravity")
     args = parser.parse_args(argv)
     try:
         payload = _input()
         if args.state_dir:
-            result = handle_hook_event(payload, provider=args.provider, state_dir=args.state_dir)
+            result = handle_hook_event(
+                payload,
+                provider=args.provider,
+                state_dir=args.state_dir,
+                event_override=args.event,
+            )
         else:
             result = response(payload, args.provider)
     except Exception:

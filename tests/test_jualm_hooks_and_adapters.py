@@ -232,6 +232,85 @@ class JualmHooksAndAdaptersTests(unittest.TestCase):
         self.assertNotIn("hookEventName", gem_start["hookSpecificOutput"])
         self.assertIn("additionalContext", gem_start["hookSpecificOutput"])
 
+        # 6. Antigravity plugin hook format: camelCase conversationId + injectSteps real-time receipt push
+        ag_start = agent_hook.handle_hook_event(
+            {"conversationId": "ag-live-conv-01", "hookEventName": "SessionStart"},
+            provider="antigravity",
+            state_dir=str(self.state_dir),
+            event_override="SessionStart",
+            spawn_background=False,
+        )
+        self.assertIn("injectSteps", ag_start)
+        ag_sess = self.broker.get_session("ag-live-conv-01")
+        ag_file = Path(ag_sess["scratch_dir"]) / "ag-step.tmp"
+        ag_file.write_bytes(b"ag-disposable-" * 64)
+        ag_reg = self.broker.publish_event(
+            event_type="register",
+            event_id="ag-reg-1",
+            producer_id="antigravity-agent",
+            task_id=ag_sess["task_id"],
+            session_id="ag-live-conv-01",
+            provider="antigravity",
+            path=str(ag_file),
+            role="scratch",
+            regeneration_ref="regen:ag-step",
+        )
+        self.broker.publish_event(
+            event_type="seal",
+            event_id="ag-seal-1",
+            producer_id="antigravity-agent",
+            task_id=ag_sess["task_id"],
+            session_id="ag-live-conv-01",
+            provider="antigravity",
+            artifact_id=ag_reg["artifact_id"],
+        )
+        self.broker.publish_event(
+            event_type="checkpoint_verified",
+            event_id="ag-chk-1",
+            producer_id="antigravity-agent",
+            task_id=ag_sess["task_id"],
+            session_id="ag-live-conv-01",
+            provider="antigravity",
+            artifact_id=ag_reg["artifact_id"],
+        )
+        ag_post_tool = agent_hook.handle_hook_event(
+            {"conversationId": "ag-live-conv-01", "hookEventName": "PostToolUse"},
+            provider="antigravity",
+            state_dir=str(self.state_dir),
+            event_override="PostToolUse",
+            spawn_background=False,
+        )
+        self.assertEqual(ag_post_tool, {})
+        self.broker.drain_event_queue()
+        self.assertFalse(ag_file.exists())
+        ag_post_inv = agent_hook.handle_hook_event(
+            {"conversationId": "ag-live-conv-01", "hookEventName": "PostInvocation"},
+            provider="antigravity",
+            state_dir=str(self.state_dir),
+            event_override="PostInvocation",
+            spawn_background=False,
+        )
+        injected_md = ag_post_inv["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+        self.assertIn("🧹 GC Receipt", injected_md)
+        self.assertIn("verified deleted: 1", injected_md)
+        # Subsequent PreInvocation sees zero duplicate receipts
+        ag_pre_inv = agent_hook.handle_hook_event(
+            {"conversationId": "ag-live-conv-01", "hookEventName": "PreInvocation"},
+            provider="antigravity",
+            state_dir=str(self.state_dir),
+            event_override="PreInvocation",
+            spawn_background=False,
+        )
+        self.assertEqual(ag_pre_inv, {})
+        ag_stop = agent_hook.handle_hook_event(
+            {"conversationId": "ag-live-conv-01", "hookEventName": "Stop"},
+            provider="antigravity",
+            state_dir=str(self.state_dir),
+            event_override="Stop",
+            spawn_background=False,
+        )
+        self.assertEqual(ag_stop, {"decision": "allow"})
+
     def test_cas_hook_installer_upgrades_legacy_aps_and_preserves_unrelated_hooks(self):
         # Seed Claude settings with an unrelated hook AND a legacy 0.2.0a1 APS SessionStart hook
         claude_cfg = {
@@ -257,13 +336,18 @@ class JualmHooksAndAdaptersTests(unittest.TestCase):
         (self.home / ".codex" / "hooks.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "/usr/bin/true"}]}]}}))
         (self.home / ".gemini" / "settings.json").write_text(json.dumps({"hooks": {"BeforeTool": [{"matcher": "^run_shell_command$", "hooks": [{"type": "command", "command": "/usr/bin/true", "timeout": 5000}]}]}}))
 
-        for prov in ("claude", "codex", "gemini"):
+        for prov in ("claude", "codex", "gemini", "antigravity"):
             res = install_agent_hooks.install(
                 str(self.home), prov, sys.executable, state_dir=str(self.state_dir)
             )
             self.assertEqual(res["status"], "configured")
             self.assertIn("supported_hooks", res)
             self.assertIn("wrapper_required_events", res)
+
+        ag_hooks = json.loads((self.home / ".gemini" / "config" / "plugins" / "aps-jualm-lifecycle" / "hooks.json").read_text())
+        self.assertIn("aps-jualm-lifecycle", ag_hooks)
+        for ev in ("SessionStart", "PreInvocation", "PostToolUse", "PostInvocation", "Stop"):
+            self.assertIn(ev, ag_hooks["aps-jualm-lifecycle"])
 
         updated_claude = json.loads((self.home / ".claude" / "settings.json").read_text())
         self.assertEqual(updated_claude["model"], "opus")
