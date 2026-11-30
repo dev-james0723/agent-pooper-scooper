@@ -95,8 +95,14 @@ def handle_hook_event(
         or value.get("event")
         or ""
     )
-    raw_sid = value.get("session_id") or value.get("conversation_id") or value.get("conversationId")
+    raw_sid = (
+        value.get("session_id")
+        or value.get("sessionId")
+        or value.get("conversation_id")
+        or value.get("conversationId")
+    )
     session_id = _safe_session_id(raw_sid, provider)
+    is_anonymous = session_id.endswith("-anon")
     task_id = f"task-{session_id}"
     producer_id = f"{provider}-agent"
 
@@ -107,7 +113,7 @@ def handle_hook_event(
     )
 
     def _drain_pending_outbox() -> list[str]:
-        if not broker.has_pending_outbox_fast(session_id):
+        if is_anonymous or not broker.has_pending_outbox_fast(session_id):
             return []
         try:
             pending = broker.drain_outbox(session_id=session_id, mark_delivered=True)
@@ -128,29 +134,30 @@ def handle_hook_event(
         if source not in ("startup", "resume", "clear", "compact", "fork"):
             return {}
         outbox_msgs = _drain_pending_outbox()
-        try:
-            broker.allocate_task_scratch(
-                task_id=task_id,
-                session_id=session_id,
-                producer_id=producer_id,
-                provider=provider,
-            )
-            broker.prepare_browser_context(session_id)
-            if source == "resume":
-                broker.enqueue_hook_event(
-                    {
-                        "kind": "resume",
-                        "session_id": session_id,
-                        "task_id": task_id,
-                        "producer_id": producer_id,
-                        "provider": provider,
-                        "event_id": "hk_res_" + uuid.uuid4().hex[:16],
-                    }
+        if not is_anonymous:
+            try:
+                broker.allocate_task_scratch(
+                    task_id=task_id,
+                    session_id=session_id,
+                    producer_id=producer_id,
+                    provider=provider,
                 )
-                if spawn_background:
-                    _spawn_detached_drain(state_dir)
-        except Exception:
-            pass
+                broker.prepare_browser_context(session_id)
+                if source == "resume":
+                    broker.enqueue_hook_event(
+                        {
+                            "kind": "resume",
+                            "session_id": session_id,
+                            "task_id": task_id,
+                            "producer_id": producer_id,
+                            "provider": provider,
+                            "event_id": "hk_res_" + uuid.uuid4().hex[:16],
+                        }
+                    )
+                    if spawn_background:
+                        _spawn_detached_drain(state_dir)
+            except Exception:
+                pass
         if provider == "antigravity":
             return _antigravity_inject_steps(outbox_msgs, include_guide=True)
         text = JUALM_GUIDE_TEMPLATE
@@ -162,6 +169,8 @@ def handle_hook_event(
         return {"hookSpecificOutput": specific}
 
     if provider == "antigravity" and event_name in ("PreInvocation", "PostInvocation"):
+        if is_anonymous:
+            return {}
         return _antigravity_inject_steps(_drain_pending_outbox(), include_guide=False)
 
     mapped_kind = {
@@ -174,6 +183,11 @@ def handle_hook_event(
     }.get(event_name)
 
     if mapped_kind is None:
+        return {}
+
+    if is_anonymous:
+        if provider == "antigravity" and event_name == "Stop":
+            return {"decision": "allow"}
         return {}
 
     # Antigravity PostToolUse/Stop expect {} / {"decision":"allow"} and push receipts via Pre/PostInvocation;

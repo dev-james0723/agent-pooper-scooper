@@ -251,6 +251,7 @@ def _install_antigravity_plugin(home, python, state_dir, dry_run=False):
         return result
 
     cur = _open_directory(home / '.gemini')
+    bdir = lock = None
     try:
         for seg in ('config', 'plugins', 'aps-jualm-lifecycle'):
             try:
@@ -265,30 +266,45 @@ def _install_antigravity_plugin(home, python, state_dir, dry_run=False):
                 raise ValueError('unsafe antigravity plugin directory')
             os.close(cur)
             cur = nxt
-        before_hooks, _ = _read(cur, 'hooks.json')
-        before_plug, _ = _read(cur, 'plugin.json')
+        bdir = _backups(home)
+        lock = os.open('antigravity.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                       0o600, dir_fd=bdir)
+        li = os.fstat(lock)
+        if (not stat.S_ISREG(li.st_mode) or li.st_nlink != 1 or li.st_uid != os.getuid()
+                or stat.S_IMODE(li.st_mode) != 0o600):
+            raise ValueError('unsafe installer lock')
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        before_hooks, hooks_id = _read(cur, 'hooks.json')
+        before_plug, plug_id = _read(cur, 'plugin.json')
         if before_hooks == raw_hooks and before_plug == raw_plugin:
             result['status'] = 'unchanged'
             result['configuration_sha256'] = hashlib.sha256(raw_hooks).hexdigest()
             return result
         if before_hooks is not None:
-            bdir = _backups(home)
-            try:
-                bname = 'antigravity-' + uuid.uuid4().hex + '.json'
-                _new_file(bdir, bname, before_hooks)
-                result['backup_name'] = bname
-            finally:
-                os.close(bdir)
-        for fname, payload in (('plugin.json', raw_plugin), ('hooks.json', raw_hooks)):
-            stage = '.aps-ag-' + uuid.uuid4().hex + '.json'
-            _new_file(cur, stage, payload)
-            os.chmod(stage, 0o644, dir_fd=cur, follow_symlinks=False)
-            os.replace(stage, fname, src_dir_fd=cur, dst_dir_fd=cur)
+            bname = 'antigravity-' + uuid.uuid4().hex + '.json'
+            _new_file(bdir, bname, before_hooks)
+            result['backup_name'] = bname
+        stage_plug = '.aps-ag-plug-' + uuid.uuid4().hex + '.json'
+        stage_hooks = '.aps-ag-hooks-' + uuid.uuid4().hex + '.json'
+        _new_file(cur, stage_plug, raw_plugin)
+        os.chmod(stage_plug, 0o644, dir_fd=cur, follow_symlinks=False)
+        _new_file(cur, stage_hooks, raw_hooks)
+        os.chmod(stage_hooks, 0o644, dir_fd=cur, follow_symlinks=False)
+        if _read(cur, 'hooks.json') != (before_hooks, hooks_id) or _read(cur, 'plugin.json') != (before_plug, plug_id):
+            raise ValueError('antigravity plugin changed concurrently; staged evidence retained')
+        os.replace(stage_plug, 'plugin.json', src_dir_fd=cur, dst_dir_fd=cur)
+        os.replace(stage_hooks, 'hooks.json', src_dir_fd=cur, dst_dir_fd=cur)
         os.fsync(cur)
-        result['configuration_sha256'] = hashlib.sha256(raw_hooks).hexdigest()
+        cur_hooks, _ = _read(cur, 'hooks.json')
+        cur_plug, _ = _read(cur, 'plugin.json')
+        if cur_hooks != raw_hooks or cur_plug != raw_plugin:
+            raise ValueError('antigravity plugin read-back mismatch')
+        result['configuration_sha256'] = hashlib.sha256(cur_hooks).hexdigest()
         return result
     finally:
-        os.close(cur)
+        for fd in (lock, bdir, cur):
+            if fd is not None:
+                os.close(fd)
 
 
 def install(home, provider, python, dry_run=False, *, state_dir=None):

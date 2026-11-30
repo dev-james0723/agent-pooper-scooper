@@ -149,6 +149,44 @@ class JualmServiceAndPressureTests(unittest.TestCase):
             self.assertEqual(p3["mode"], "normal")
             self.assertFalse(p3["optional_captures_throttled"])
 
+    def test_multivolume_external_ssd_never_masks_internal_boot_volume_pressure_and_zero_restart_enroll(self):
+        gib = 1024 ** 3
+        r_ext = self.broker.grant_root(str(self.ext_root), label="ext4tb", is_external=True, max_task_bytes=2 * gib)
+        self.broker.run_root_canary(r_ext["root_id"])
+        self.broker.configure_pressure_policy(target_free_bytes=500 * gib, hysteresis_bytes=25 * gib)
+
+        def fake_usage(path):
+            if str(path).startswith(str(self.ext_root)):
+                return {"device": 2, "free_bytes": 1065 * gib, "total_bytes": 4000 * gib}
+            return {"device": 1, "free_bytes": 87 * gib, "total_bytes": 2000 * gib}
+
+        with mock.patch.object(disk, "volume_usage", side_effect=fake_usage):
+            pres = self.broker.evaluate_pressure()
+            self.assertEqual(pres["mode"], "pressure_elevated")
+            self.assertEqual(pres["free_bytes"], 87 * gib)
+            self.assertTrue(pres["external_ssd_available"])
+            self.assertTrue(pres["optional_captures_throttled"])
+            self.assertFalse(pres["safety_gates_weakened"])
+
+            # Existing already-running session auto-enrolls on first post_tool without forced restart,
+            # routing scratch onto the verified external SSD root under elevated internal pressure.
+            self.broker.enqueue_hook_event(
+                {
+                    "kind": "post_tool",
+                    "session_id": "live-existing-session-01",
+                    "task_id": "task-live-existing-session-01",
+                    "producer_id": "antigravity-agent",
+                    "provider": "antigravity",
+                    "event_id": "ev-live-existing-01",
+                }
+            )
+            drain_res = self.broker.drain_event_queue()
+            self.assertEqual(drain_res["processed_events"], 1)
+            sess = self.broker.get_session("live-existing-session-01")
+            self.assertEqual(sess["root_id"], r_ext["root_id"])
+            self.assertTrue(Path(sess["scratch_dir"]).is_dir())
+            self.assertTrue((Path(sess["scratch_dir"]) / "browser" / "downloads").is_dir())
+
     def test_reboot_st_dev_empty_registry_cutover_and_plist_replace(self):
         reboot_dir = self.tmp / "reboot-autopilot"
         archive_dir = self.tmp / "reboot-autopilot-archived"
@@ -185,6 +223,171 @@ class JualmServiceAndPressureTests(unittest.TestCase):
             str(exe), str(reboot_dir), str(agents), no_start=True, replace_existing=True
         )
         self.assertEqual(up["status"], "replaced")
+
+    def test_security_hardening_invariants_p1_to_p3(self):
+        from agent_pooper_scooper import agent_hook
+        from tools import install_agent_hooks
+
+        gib = 1024 ** 3
+        r_ext = self.broker.grant_root(str(self.ext_root), label="ext4tb", is_external=True, max_task_bytes=2 * gib)
+        self.broker.run_root_canary(r_ext["root_id"])
+        self.broker.configure_pressure_policy(target_free_bytes=500 * gib, hysteresis_bytes=25 * gib)
+
+        # P2-1: Partial statvfs failure on state_dir fails closed to unknown_volume_conservative (never masked by 4TB SSD)
+        def fail_boot_usage(path):
+            if str(path).startswith(str(self.ext_root)):
+                return {"device": 2, "free_bytes": 1065 * gib, "total_bytes": 4000 * gib}
+            raise OSError("boot_statvfs_failed")
+
+        with mock.patch.object(disk, "volume_usage", side_effect=fail_boot_usage):
+            p_fail = self.broker.evaluate_pressure()
+            self.assertEqual(p_fail["mode"], "unknown_volume_conservative")
+            self.assertIsNone(p_fail["free_bytes"])
+            self.assertTrue(p_fail["optional_captures_throttled"])
+
+        # P2-1: probe_path does not mutate persisted global hysteresis state
+        with mock.patch.object(disk, "volume_usage", return_value={"device": 1, "free_bytes": 450 * gib, "total_bytes": 2000 * gib}):
+            self.assertEqual(self.broker.evaluate_pressure()["mode"], "pressure_elevated")
+        with mock.patch.object(disk, "volume_usage", return_value={"device": 2, "free_bytes": 900 * gib, "total_bytes": 4000 * gib}):
+            p_probe = self.broker.evaluate_pressure(probe_path=str(self.ext_root))
+            self.assertEqual(p_probe["mode"], "normal")
+        with mock.patch.object(disk, "volume_usage", return_value={"device": 1, "free_bytes": 510 * gib, "total_bytes": 2000 * gib}):
+            # Still inside 500+25 GiB hysteresis band because probe_path did not overwrite mode!
+            self.assertEqual(self.broker.evaluate_pressure()["mode"], "pressure_elevated")
+
+        # P1-2: -anon fallback never allocates shared session, enqueues events, or leaks receipts across threads
+        with self.assertRaises(jualm.JualmError):
+            self.broker.allocate_task_scratch(
+                task_id="task-codex-anon", session_id="codex-anon", producer_id="codex-agent", provider="codex"
+            )
+        r_anon = agent_hook.handle_hook_event(
+            {"hook_event_name": "SessionStart", "source": "startup"},
+            provider="codex",
+            state_dir=str(self.broker.state_dir),
+            spawn_background=False,
+        )
+        self.assertIn("hookSpecificOutput", r_anon)
+        with self.assertRaises(jualm.JualmError):
+            self.broker.get_session("codex-anon")
+        # CamelCase sessionId works cleanly
+        agent_hook.handle_hook_event(
+            {"hookEventName": "SessionStart", "source": "startup", "sessionId": "camel-sess-1"},
+            provider="antigravity",
+            state_dir=str(self.broker.state_dir),
+            spawn_background=False,
+        )
+        self.assertEqual(self.broker.get_session("camel-sess-1")["session_id"], "camel-sess-1")
+
+        # P2-2: Reject .jualm-root.json, .quarantine, foreign-session scratch, cross-producer ref release, & mismatched checkpoint
+        s_a = self.broker.allocate_task_scratch(task_id="t-a", session_id="s-a", producer_id="prod-a", provider="claude")
+        s_b = self.broker.allocate_task_scratch(task_id="t-b", session_id="s-b", producer_id="prod-b", provider="claude")
+        f_b = Path(s_b["scratch_dir"]) / "secret.bin"
+        f_b.write_bytes(b"b-only")
+        for forbidden_path in (
+            Path(self.ext_root) / ".jualm-root.json",
+            Path(self.ext_root) / ".quarantine" / "fake.bin",
+            f_b,
+        ):
+            with self.assertRaises(jualm.JualmError):
+                self.broker.publish_event(
+                    event_type="register",
+                    event_id="bad-" + forbidden_path.name,
+                    producer_id="prod-a",
+                    task_id="t-a",
+                    session_id="s-a",
+                    provider="claude",
+                    path=str(forbidden_path),
+                    role="scratch",
+                )
+
+        f_a = Path(s_a["scratch_dir"]) / "work.bin"
+        f_a.write_bytes(b"a-data")
+        aid_a = self.broker.publish_event(
+            event_type="register",
+            event_id="reg-a",
+            producer_id="prod-a",
+            task_id="t-a",
+            session_id="s-a",
+            provider="claude",
+            path=str(f_a),
+            role="scratch",
+            regeneration_ref="regen:a",
+        )["artifact_id"]
+        ref_id = self.broker.publish_event(
+            event_type="future_ref_add",
+            event_id="ref-add-b",
+            producer_id="prod-b",
+            task_id="t-b",
+            session_id="s-b",
+            provider="claude",
+            artifact_id=aid_a,
+        )["ref_id"]
+        with self.assertRaises(jualm.JualmError):
+            self.broker.publish_event(
+                event_type="release",
+                event_id="rel-wrong-maker",
+                producer_id="prod-a",
+                task_id="t-a",
+                session_id="s-a",
+                provider="claude",
+                ref_id=ref_id,
+            )
+        with self.assertRaises(jualm.JualmError):
+            self.broker.publish_event(
+                event_type="checkpoint_verified",
+                event_id="chk-wrong-sess",
+                producer_id="prod-b",
+                task_id="t-b",
+                session_id="s-b",
+                provider="claude",
+                artifact_id=aid_a,
+            )
+
+        # P2-3: Transient lock timeout retains queued event instead of dropping it
+        self.broker.enqueue_hook_event(
+            {
+                "kind": "checkpoint",
+                "session_id": "s-a",
+                "task_id": "t-a",
+                "producer_id": "prod-a",
+                "provider": "claude",
+                "event_id": "ev-timeout-retain",
+            }
+        )
+        qdir = Path(self.broker.state_dir) / "queue"
+        self.assertEqual(len(list(qdir.glob("*.json"))), 1)
+        with mock.patch.object(self.broker, "scan_session_scratch", side_effect=jualm.JualmError("broker_flock_timeout")):
+            self.broker.drain_event_queue()
+        self.assertEqual(len(list(qdir.glob("*.json"))), 1)
+        self.broker.drain_event_queue()
+        self.assertEqual(len(list(qdir.glob("*.json"))), 0)
+
+        # P3-1: Outbox hint keys do not collide across distinct session IDs & receipt basenames are sanitized
+        self.assertNotEqual(jualm._outbox_hint_name("sess:1"), jualm._outbox_hint_name("sess@1"))
+        fmt = jualm.format_gc_receipt(
+            {
+                "status": "ACTIVE_REMOVED",
+                "producer_id": "ag-agent",
+                "generated": {"count": 1, "logical_bytes": 1024, "allocated_bytes": 4096},
+                "verified_removed": {"count": 1, "logical_bytes": 1024},
+                "retained": {"count": 0, "logical_bytes": 0, "by_reason": {}},
+                "unknown": {"count": 0, "bytes": 0},
+                "capacity": {"free_delta_bytes": 4096},
+                "receipt_id": "rcpt_test",
+                "sample_basenames": ["evil```break\ninject.tmp (scratch)"],
+            }
+        )
+        self.assertNotIn("```", fmt)
+        self.assertNotIn("\n", fmt)
+
+        # P2-3: Antigravity plugin installer uses lock + CAS and produces backup
+        fake_home = self.tmp / "fake-home"
+        fake_home.mkdir(mode=0o700)
+        (fake_home / ".gemini").mkdir(mode=0o700)
+        res1 = install_agent_hooks.install(fake_home, "antigravity", sys.executable, state_dir=str(self.broker.state_dir))
+        self.assertEqual(res1["status"], "configured")
+        res2 = install_agent_hooks.install(fake_home, "antigravity", sys.executable, state_dir=str(self.broker.state_dir))
+        self.assertEqual(res2["status"], "unchanged")
 
 
 if __name__ == "__main__":

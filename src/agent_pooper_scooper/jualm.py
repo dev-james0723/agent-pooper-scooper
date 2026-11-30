@@ -213,6 +213,50 @@ def _open_root_nofollow(path: str) -> tuple[int, os.stat_result]:
     return fd, st
 
 
+_ORIG_VOLUME_USAGE = disk.volume_usage
+
+
+def _volume_usage_nofollow(
+    path: str,
+    *,
+    expected_dev: int | None = None,
+    expected_ino: int | None = None,
+) -> dict | None:
+    """Measure volume capacity via an O_NOFOLLOW directory descriptor without following symlinks."""
+    try:
+        raw = os.fspath(path)
+        norm = os.path.normpath(raw)
+        if not os.path.isabs(norm) or norm != raw.rstrip("/") or os.path.realpath(norm) != norm:
+            return None
+        parent_fd, leaf = disk._open_parent(norm)
+        try:
+            fd = os.open(leaf, _DIR_FLAGS, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+    except Exception:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or (stat.S_IMODE(st.st_mode) & 0o022):
+            return None
+        if expected_dev is not None and expected_ino is not None:
+            if (st.st_dev, st.st_ino) != (expected_dev, expected_ino):
+                return None
+        if disk.volume_usage is not _ORIG_VOLUME_USAGE:
+            return dict(disk.volume_usage(norm))
+        vfs = os.statvfs(fd)
+        return {
+            "device": st.st_dev,
+            "total_bytes": vfs.f_blocks * vfs.f_frsize,
+            "free_bytes": vfs.f_bfree * vfs.f_frsize,
+            "available_bytes": vfs.f_bavail * vfs.f_frsize,
+        }
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def _open_relative_parent(root_fd: int, relative_path: str):
     if (
@@ -224,14 +268,17 @@ def _open_relative_parent(root_fd: int, relative_path: str):
     ):
         raise JualmError("invalid_relative_path")
     parts = relative_path.split("/")
-    if any(p in ("", ".", "..", ".git") for p in parts):
+    if any(
+        p in ("", ".", "..", ".git", ROOT_MARKER_FILENAME, ".quarantine") or p.startswith(".canary")
+        for p in parts
+    ):
         raise JualmError("forbidden_relative_component")
     cur_fd = os.dup(root_fd)
     try:
         for comp in parts[:-1]:
             nxt = os.open(comp, _DIR_FLAGS, dir_fd=cur_fd)
             st = os.fstat(nxt)
-            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or (stat.S_IMODE(st.st_mode) & 0o022):
                 os.close(nxt)
                 raise JualmError("intermediate_directory_untrusted")
             os.close(cur_fd)
@@ -384,10 +431,18 @@ def validate_pod_b_record(record: object, *, expected_uid: int | None = None) ->
     return dict(record)
 
 
+def _outbox_hint_name(session_id: str) -> str:
+    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
+
+
+def _sanitize_receipt_item(raw: object) -> str:
+    return re.sub(r"[^A-Za-z0-9_. ()-]+", "_", str(raw))[:96].replace("```", "___")
+
+
 def format_gc_receipt(receipt: dict) -> str:
     """Format Traditional Chinese / Cantonese same-thread GC receipt per inflight-artifact-gc contract."""
     status = receipt["status"]
-    agent = receipt.get("producer_id") or receipt.get("provider") or "agent"
+    agent = _sanitize_receipt_item(receipt.get("producer_id") or receipt.get("provider") or "agent")
     gen = receipt["generated"]
     rem = receipt["verified_removed"]
     ret = receipt["retained"]
@@ -403,9 +458,9 @@ def format_gc_receipt(receipt: dict) -> str:
         delta_str = f"measured {delta_mib:+.2f} MiB (APFS volume Δ, includes concurrent writers)"
 
     reasons = ret.get("by_reason") or {}
-    reason_str = ", ".join(f"{k}:{v}" for k, v in sorted(reasons.items())) if reasons else "none"
-    samples = receipt.get("sample_basenames") or []
-    sample_suffix = f" | items: {', '.join(samples[:5])}" if samples else ""
+    reason_str = ", ".join(f"{_sanitize_receipt_item(k)}:{v}" for k, v in sorted(reasons.items())) if reasons else "none"
+    samples = [_sanitize_receipt_item(s) for s in (receipt.get("sample_basenames") or [])[:5]]
+    sample_suffix = f" | items: {', '.join(samples)}" if samples else ""
     unk_suffix = f" | unknown: {unk['count']} ({unk.get('bytes', 0)} B)" if unk["count"] else " | unknown: 0 (0 B)"
 
     return (
@@ -926,19 +981,47 @@ class JualmBroker:
         with self._tx() as conn:
             pol = self._get_policy(conn, "pressure_policy")
             roots = [dict(r) for r in conn.execute("SELECT * FROM roots WHERE paused=0 AND ac_owned=0").fetchall()]
-        target_path = probe_path or (roots[0]["path"] if roots else self.state_dir)
-        try:
-            vol = disk.volume_usage(target_path)
-            free_bytes = vol["free_bytes"]
-            total_bytes = vol["total_bytes"]
-        except OSError:
-            free_bytes = None
-            total_bytes = None
+
+        ext_available = False
+        fail_closed_probe = False
+        measured_volumes: dict[int, dict] = {}
+
+        for r in roots:
+            r_vol = _volume_usage_nofollow(r["path"], expected_dev=r["dev"], expected_ino=r["ino"])
+            if r["is_external"] and r["canary_verified"] and r_vol is not None:
+                ext_available = True
+            if probe_path is None:
+                if r_vol is not None:
+                    dev = int(r_vol["device"])
+                    if dev not in measured_volumes or r_vol["free_bytes"] < measured_volumes[dev]["free_bytes"]:
+                        measured_volumes[dev] = r_vol
+                elif not r["is_external"] or os.path.lexists(r["path"]):
+                    fail_closed_probe = True
+
+        if probe_path is not None:
+            p_vol = _volume_usage_nofollow(probe_path)
+            if p_vol is not None:
+                free_bytes = p_vol["free_bytes"]
+                total_bytes = p_vol["total_bytes"]
+            else:
+                free_bytes = None
+                total_bytes = None
+        else:
+            state_vol = _volume_usage_nofollow(self.state_dir)
+            if state_vol is None or fail_closed_probe:
+                free_bytes = None
+                total_bytes = None
+            else:
+                s_dev = int(state_vol["device"])
+                if s_dev not in measured_volumes or state_vol["free_bytes"] < measured_volumes[s_dev]["free_bytes"]:
+                    measured_volumes[s_dev] = state_vol
+                constrained = min(measured_volumes.values(), key=lambda v: v["free_bytes"])
+                free_bytes = constrained["free_bytes"]
+                total_bytes = constrained["total_bytes"]
 
         target = pol.get("target_free_bytes", DEFAULT_TARGET_FREE_BYTES)
         hyst = pol.get("hysteresis_bytes", DEFAULT_HYSTERESIS_BYTES)
         prev_mode = pol.get("mode", "normal")
-        ext_available = any(r["is_external"] and r["canary_verified"] and os.path.isdir(r["path"]) for r in roots)
 
         if free_bytes is None:
             mode = "unknown_volume_conservative"
@@ -947,10 +1030,11 @@ class JualmBroker:
         else:
             mode = "normal" if free_bytes >= target + hyst else "pressure_elevated"
 
-        with self._tx() as conn:
-            cur = self._get_policy(conn, "pressure_policy")
-            cur["mode"] = mode
-            self._set_policy(conn, "pressure_policy", cur)
+        if probe_path is None:
+            with self._tx() as conn:
+                cur = self._get_policy(conn, "pressure_policy")
+                cur["mode"] = mode
+                self._set_policy(conn, "pressure_policy", cur)
 
         return {
             "mode": mode,
@@ -976,6 +1060,8 @@ class JualmBroker:
     ) -> dict:
         _check_id(task_id, "task_id")
         _check_id(session_id, "session_id")
+        if session_id.endswith("-anon"):
+            raise JualmError("anonymous_session_refused", session_id)
         _check_id(producer_id, "producer_id")
         if provider not in PROVIDERS:
             raise JualmError("unsupported_provider", provider)
@@ -1192,6 +1278,15 @@ class JualmBroker:
                 if not path or role not in ROLES:
                     raise JualmError("register_requires_path_and_valid_role")
                 root, rel = self._resolve_managed_path(conn, path)
+                norm_target = os.path.normpath(os.path.join(root["path"], rel))
+                foreign_sessions = conn.execute(
+                    "SELECT session_id, scratch_dir FROM sessions WHERE root_id=? AND session_id != ?",
+                    (root["root_id"], session_id),
+                ).fetchall()
+                for fs in foreign_sessions:
+                    fdir = os.path.normpath(fs["scratch_dir"])
+                    if norm_target == fdir or norm_target.startswith(fdir + os.sep):
+                        raise JualmError("foreign_session_scratch_refused", fs["session_id"])
                 root_fd, _ = _open_root_nofollow(root["path"])
                 try:
                     with _open_relative_parent(root_fd, rel) as (pfd, leaf):
@@ -1409,8 +1504,8 @@ class JualmBroker:
                     aid = row["artifact_id"]
                 elif ref_id:
                     row = conn.execute("SELECT * FROM refs WHERE ref_id=?", (ref_id,)).fetchone()
-                    if row is None:
-                        raise JualmError("ref_not_found")
+                    if row is None or row["consumer_id"] != producer_id:
+                        raise JualmError("ref_release_refused")
                     conn.execute("UPDATE refs SET state='released' WHERE ref_id=?", (ref_id,))
                     aid = row["artifact_id"]
                 else:
@@ -1434,6 +1529,9 @@ class JualmBroker:
             elif event_type == "future_ref_remove":
                 if not ref_id:
                     raise JualmError("ref_id_required")
+                row = conn.execute("SELECT * FROM refs WHERE ref_id=?", (ref_id,)).fetchone()
+                if row is None or row["consumer_id"] != producer_id:
+                    raise JualmError("ref_release_refused")
                 conn.execute("UPDATE refs SET state='released' WHERE ref_id=?", (ref_id,))
                 result = {"status": "future_ref_removed", "ref_id": ref_id}
 
@@ -1458,6 +1556,10 @@ class JualmBroker:
 
             elif event_type == "checkpoint_verified":
                 cid = "chk_" + uuid.uuid4().hex[:16]
+                if artifact_id:
+                    art = self._require_art(conn, artifact_id)
+                    if art["session_id"] != session_id or art["task_id"] != task_id:
+                        raise JualmError("checkpoint_session_or_task_mismatch")
                 conn.execute(
                     "INSERT INTO checkpoints VALUES(?,?,?,?,?)",
                     (cid, task_id, session_id, producer_id, now_iso),
@@ -1631,12 +1733,6 @@ class JualmBroker:
             gpause = self._get_policy(conn, "global_pause").get("paused", False)
             roots_map = {r["root_id"]: dict(r) for r in conn.execute("SELECT * FROM roots").fetchall()}
             sessions_map = {s["session_id"]: dict(s) for s in conn.execute("SELECT * FROM sessions").fetchall()}
-            probe_root = next((r["path"] for r in roots_map.values() if not r["ac_owned"] and os.path.isdir(r["path"])), self.state_dir)
-            try:
-                free_before = disk.volume_usage(probe_root)["free_bytes"]
-            except OSError:
-                free_before = None
-
             now_ts = time.time()
             now_iso = _utc_now()
 
@@ -1660,6 +1756,28 @@ class JualmBroker:
                 params = (session_id,)
             query += " ORDER BY updated_at ASC"
             candidates = conn.execute(query, params).fetchall()
+
+            before_by_dev: dict[int, int] = {}
+            probe_specs_by_dev: dict[int, tuple[str, int | None, int | None]] = {}
+            root_dev_map: dict[str, int] = {}
+            for r in roots_map.values():
+                if r["ac_owned"] or r["paused"] or not r["canary_verified"]:
+                    continue
+                rvol = _volume_usage_nofollow(r["path"], expected_dev=r["dev"], expected_ino=r["ino"])
+                if rvol is not None:
+                    rdev = int(rvol["device"])
+                    root_dev_map[r["root_id"]] = rdev
+                    if rdev not in before_by_dev:
+                        before_by_dev[rdev] = rvol["free_bytes"]
+                        probe_specs_by_dev[rdev] = (r["path"], r["dev"], r["ino"])
+            state_vol = _volume_usage_nofollow(self.state_dir)
+            state_dev: int | None = None
+            if state_vol is not None:
+                state_dev = int(state_vol["device"])
+                if state_dev not in before_by_dev:
+                    before_by_dev[state_dev] = state_vol["free_bytes"]
+                    probe_specs_by_dev[state_dev] = (self.state_dir, None, None)
+            mutated_devs: set[int] = set()
 
             for art in candidates:
                 if time.monotonic() >= deadline or (removed_count + quarantined_count) >= obj_limit or removed_logical >= byte_limit:
@@ -1893,8 +2011,10 @@ class JualmBroker:
                                         removed_count += 1
                                         removed_logical += art["logical_bytes"]
                                         removed_allocated += art["allocated_bytes"]
+                                        mutated_devs.add(int(fst.st_dev))
                                         if len(sample_basenames) < 5:
-                                            sample_basenames.append(f"{art['basename']} ({art['role']})")
+                                            safe_bname = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(art["basename"]))[:80]
+                                            sample_basenames.append(f"{safe_bname} ({art['role']})")
                                 except Exception:
                                     conn.execute(
                                         "UPDATE ops SET state='unknown', finished_at=? WHERE op_id=?",
@@ -1922,9 +2042,37 @@ class JualmBroker:
                 finally:
                     os.close(root_fd)
 
-            try:
-                free_after = disk.volume_usage(probe_root)["free_bytes"]
-            except OSError:
+            target_dev: int | None = None
+            if len(mutated_devs) > 1:
+                target_dev = None
+            elif len(mutated_devs) == 1:
+                target_dev = next(iter(mutated_devs))
+            else:
+                if session_id and session_id in sessions_map:
+                    target_dev = root_dev_map.get(sessions_map[session_id]["root_id"])
+                if target_dev is None:
+                    for cand in candidates:
+                        if (
+                            cand["role"] in DISPOSABLE_ROLES
+                            and cand["sealed_at"] is not None
+                            and cand["state"] not in ("KEEP", "REVIEW")
+                            and not cand["pinned"]
+                            and cand["root_id"] in root_dev_map
+                        ):
+                            target_dev = root_dev_map[cand["root_id"]]
+                            break
+                if target_dev is None and root_dev_map:
+                    target_dev = next(iter(root_dev_map.values()))
+                if target_dev is None:
+                    target_dev = state_dev
+
+            if target_dev is not None and target_dev in probe_specs_by_dev:
+                free_before = before_by_dev.get(target_dev)
+                ppath, edev, eino = probe_specs_by_dev[target_dev]
+                after_vol = _volume_usage_nofollow(ppath, expected_dev=edev, expected_ino=eino)
+                free_after = after_vol["free_bytes"] if after_vol is not None else None
+            else:
+                free_before = None
                 free_after = None
 
             receipt = self._build_and_store_receipt(
@@ -2080,7 +2228,7 @@ class JualmBroker:
         if outbox_state == "pending":
             pdir = os.path.join(self.state_dir, "outbox-pending")
             os.makedirs(pdir, mode=0o700, exist_ok=True)
-            hint = os.path.join(pdir, re.sub(r"[^A-Za-z0-9_.-]+", "_", eff_sess)[:96])
+            hint = os.path.join(pdir, _outbox_hint_name(eff_sess))
             try:
                 Path(hint).write_bytes(b"1")
                 os.chmod(hint, 0o600)
@@ -2092,7 +2240,7 @@ class JualmBroker:
         hint = os.path.join(
             self.state_dir,
             "outbox-pending",
-            re.sub(r"[^A-Za-z0-9_.-]+", "_", session_id)[:96],
+            _outbox_hint_name(session_id),
         )
         return os.path.exists(hint)
 
@@ -2125,7 +2273,7 @@ class JualmBroker:
                 hint = os.path.join(
                     self.state_dir,
                     "outbox-pending",
-                    re.sub(r"[^A-Za-z0-9_.-]+", "_", session_id)[:96],
+                    _outbox_hint_name(session_id),
                 )
                 try:
                     os.unlink(hint)
@@ -2367,11 +2515,20 @@ class JualmBroker:
             sessions_to_sweep: list[tuple[str, str]] = []
             for fname in files:
                 fpath = os.path.join(qdir, fname)
+                retain_on_timeout = False
                 try:
                     item = json.loads(Path(fpath).read_text(encoding="utf-8"))
                     kind = item.get("kind")
                     sid = item.get("session_id")
                     prov = item.get("provider", "aps")
+                    if (
+                        not isinstance(sid, str)
+                        or not _SAFE_ID.fullmatch(sid)
+                        or sid.endswith("-anon")
+                        or prov not in PROVIDERS
+                    ):
+                        processed += 1
+                        continue
                     tid = item.get("task_id") or f"task-{sid}"
                     pid = item.get("producer_id") or f"{prov}-agent"
                     ev_id = item.get("event_id") or ("q_" + fname[:-5].replace("-", "_"))
@@ -2386,6 +2543,21 @@ class JualmBroker:
                             provider=prov,
                         )
                     elif kind in ("post_tool", "checkpoint", "stop", "subagent_stop", "session_end"):
+                        if kind in ("post_tool", "checkpoint", "stop"):
+                            with self._tx() as conn:
+                                has_sess = conn.execute("SELECT 1 FROM sessions WHERE session_id=?", (sid,)).fetchone()
+                            if has_sess is None:
+                                try:
+                                    self.allocate_task_scratch(
+                                        task_id=tid,
+                                        session_id=sid,
+                                        producer_id=pid,
+                                        provider=prov,
+                                    )
+                                    self.prepare_browser_context(sid)
+                                except JualmError as alloc_exc:
+                                    if alloc_exc.code in ("broker_flock_timeout", "broker_mutex_timeout"):
+                                        raise
                         scan_res = self.scan_session_scratch(sid)
                         if kind == "checkpoint":
                             self.publish_event(
@@ -2435,13 +2607,29 @@ class JualmBroker:
                         else:
                             sessions_to_sweep.append((sid, kind))
                     processed += 1
+                except JualmError as exc:
+                    if exc.code in ("broker_flock_timeout", "broker_mutex_timeout"):
+                        try:
+                            if (time.time() - os.path.getmtime(fpath)) <= 3600.0:
+                                retain_on_timeout = True
+                        except OSError:
+                            pass
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if "locked" in msg or "busy" in msg:
+                        try:
+                            if (time.time() - os.path.getmtime(fpath)) <= 3600.0:
+                                retain_on_timeout = True
+                        except OSError:
+                            pass
                 except Exception:
                     pass
                 finally:
-                    try:
-                        os.unlink(fpath)
-                    except OSError:
-                        pass
+                    if not retain_on_timeout:
+                        try:
+                            os.unlink(fpath)
+                        except OSError:
+                            pass
 
             sweeps = 0
             seen_sweeps = set()
