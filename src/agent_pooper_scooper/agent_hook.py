@@ -120,14 +120,7 @@ def handle_hook_event(
         if include_guide:
             steps.append({"systemMessage": {"systemMessage": JUALM_GUIDE_TEMPLATE}})
         for msg in messages:
-            steps.append(
-                {
-                    "systemMessage": {
-                        "systemMessage": msg,
-                        "metadata": {"user_markdown": f"```text\n{msg}\n```"},
-                    }
-                }
-            )
+            steps.append({"systemMessage": {"systemMessage": msg}})
         return {"injectSteps": steps} if steps else {}
 
     if event_name == "SessionStart":

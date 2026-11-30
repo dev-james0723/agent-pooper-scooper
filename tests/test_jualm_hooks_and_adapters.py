@@ -290,9 +290,10 @@ class JualmHooksAndAdaptersTests(unittest.TestCase):
             event_override="PostInvocation",
             spawn_background=False,
         )
-        injected_md = ag_post_inv["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
-        self.assertIn("🧹 GC Receipt", injected_md)
-        self.assertIn("verified deleted: 1", injected_md)
+        injected_msg = ag_post_inv["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertNotIn("metadata", ag_post_inv["injectSteps"][0]["systemMessage"])
+        self.assertIn("🧹 GC Receipt", injected_msg)
+        self.assertIn("verified deleted: 1", injected_msg)
         # Subsequent PreInvocation sees zero duplicate receipts
         ag_pre_inv = agent_hook.handle_hook_event(
             {"conversationId": "ag-live-conv-01", "hookEventName": "PreInvocation"},

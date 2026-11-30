@@ -4,6 +4,8 @@ Kynlo has no guessed HTTP endpoint or executable here. A trusted host supplies
 its documented tool-call callback, or an explicitly configured APS JSON bridge.
 Notifications persist intent before dispatch; ambiguous effects are not retried.
 """
+from __future__ import annotations
+
 import json
 import io
 import math
