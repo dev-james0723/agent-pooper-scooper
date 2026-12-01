@@ -117,7 +117,7 @@ def _run_case_sensitive_apfs_planner_tests(repo: Path, python_exe: str, work_dir
                 attached_dev = ent["dev-entry"]
         cs_tmp = mnt / "tmp"
         cs_tmp.mkdir(mode=0o700, exist_ok=True)
-        env = dict(os.environ, PYTHONPATH=str(repo / "src"), TMPDIR=str(cs_tmp))
+        env = dict(os.environ, PYTHONPATH=f"{repo / 'src'}{os.pathsep}{repo / 'tests'}", TMPDIR=str(cs_tmp))
         res = _run_step(
             "case_sensitive_apfs_planner_tests",
             [
@@ -125,8 +125,8 @@ def _run_case_sensitive_apfs_planner_tests(repo: Path, python_exe: str, work_dir
                 "-B",
                 "-m",
                 "unittest",
-                "tests.test_planner.PlannerTests.test_distinct_case_sensitive_home_is_not_broad_root",
-                "tests.test_planner.PlannerTests.test_distinct_case_sensitive_names_are_not_conflated",
+                "test_planner.PlannerTests.test_distinct_case_sensitive_home_is_not_broad_root",
+                "test_planner.PlannerTests.test_distinct_case_sensitive_names_are_not_conflated",
                 "-v",
             ],
             cwd=repo,
