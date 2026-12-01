@@ -7,7 +7,7 @@ import plistlib
 import tempfile
 import unittest
 from unittest import mock
-from agent_pooper_scooper import autopilot as ap
+from agent_pooper_scooper import __version__, autopilot as ap
 from tools import install_autopilot as install
 
 
@@ -19,7 +19,7 @@ class InstallerTests(unittest.TestCase):
         self.agents = self.base / 'LaunchAgents'
         self.agents.mkdir()
         self.exe = self.base / 'aps'
-        self.exe.write_text('#!/bin/sh\nprintf "aps 0.2.0a1\\n"\n')
+        self.exe.write_text(f'#!/bin/sh\nprintf "aps {__version__}\\n"\n')
         self.exe.chmod(0o700)
         self.state = str(self.base / 'policy')
         ap.initialize(self.state)
@@ -65,7 +65,7 @@ class InstallerTests(unittest.TestCase):
     def test_service_no_shell_only_explicit_start(self):
         with mock.patch.object(install.subprocess, 'run') as run:
             run.return_value.returncode = 0
-            run.return_value.stdout = 'aps 0.2.0a1\n'
+            run.return_value.stdout = f'aps {__version__}\n'
             self.run_install()
             self.assertEqual(run.call_count, 1)
             install.install(str(self.exe), self.state, str(self.agents), no_start=False, platform='darwin')

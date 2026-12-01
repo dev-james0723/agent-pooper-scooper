@@ -1,0 +1,22 @@
+{
+  "files": {
+    "LICENSE": "0770d0f7a5455c3392c0768b5a0bb2f22408d1ac75fde851f0bb33daf0a5e6e5",
+    "agent_cleanup.py": "acede7823d068af18b514539ab7201c89fb385b8c54cc52cc262801f2e6f23e8"
+  },
+  "forbidden_capabilities": [
+    "apply",
+    "execute",
+    "safe_rmtree",
+    "force",
+    "remote",
+    "trash_empty",
+    "cache_prune"
+  ],
+  "license": "MIT",
+  "mode": "discovery-only",
+  "name": "agent-cleanup",
+  "schema": "agent-pooper-scooper/vendor-manifest",
+  "schema_version": 1,
+  "upstream_commit": "8f8d610937d0af4d603cfb589470fc48b59fc5bc",
+  "upstream_url": "https://github.com/luchasarie/agent-cleanup"
+}

@@ -21,9 +21,29 @@ import uuid
 
 PROVIDERS = {'codex': ('.codex', 'hooks.json'), 'claude': ('.claude', 'settings.json'),
              'gemini': ('.gemini', 'settings.json')}
+ANTIGRAVITY_PLUGIN_REL = ('.gemini', 'config', 'plugins', 'aps-jualm-lifecycle')
 MODULE = 'agent_pooper_scooper.agent_hook'
 MAX_CONFIG = 512 * 1024
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+PROVIDER_JUALM_EVENTS = {
+    'claude': {
+        'supported': ('SessionStart', 'PostToolUse', 'SubagentStop', 'Stop', 'SessionEnd'),
+        'wrapper_required': (),
+    },
+    'codex': {
+        'supported': ('SessionStart', 'PostToolUse', 'Stop'),
+        'wrapper_required': ('SubagentStop', 'SessionEnd'),
+    },
+    'gemini': {
+        'supported': ('SessionStart', 'AfterTool', 'AfterAgent'),
+        'wrapper_required': ('SubagentStop', 'SessionEnd'),
+    },
+    'antigravity': {
+        'supported': ('SessionStart', 'PreInvocation', 'PostToolUse', 'PostInvocation', 'Stop'),
+        'wrapper_required': ('SubagentStop', 'SessionEnd'),
+    },
+}
 
 
 def _unique(pairs):
@@ -69,6 +89,55 @@ def merged_settings(value, provider, python):
             if MODULE in str(handler.get('command', '')):
                 raise ValueError('different APS hook already configured; review before replacement')
     sessions.append(definition)
+    return value
+
+
+def merged_jualm_settings(value, provider, python, state_dir):
+    if provider not in PROVIDERS or type(value) is not dict:
+        raise ValueError('supported provider and settings object required')
+    if not os.path.isabs(python) or '\n' in python or '\0' in python:
+        raise ValueError('absolute interpreter required')
+    if not isinstance(state_dir, str) or not os.path.isabs(state_dir) or '\n' in state_dir or '\0' in state_dir:
+        raise ValueError('absolute JUALM state directory required')
+    value = copy.deepcopy(value)
+    hooks = value.setdefault('hooks', {})
+    if type(hooks) is not dict:
+        raise ValueError('invalid hooks configuration')
+
+    cmd = shlex.join([python, '-I', '-B', '-m', MODULE, '--provider', provider, '--state-dir', state_dir])
+    timeout_val = 5000 if provider == 'gemini' else 5
+
+    for event_name in PROVIDER_JUALM_EVENTS[provider]['supported']:
+        groups = hooks.setdefault(event_name, [])
+        if type(groups) is not list:
+            raise ValueError('invalid hook event group')
+        cleaned = []
+        for grp in groups:
+            if type(grp) is not dict or type(grp.get('hooks')) is not list:
+                raise ValueError('invalid existing hook entry')
+            kept_handlers = [
+                h for h in grp['hooks']
+                if type(h) is dict and MODULE not in str(h.get('command', ''))
+            ]
+            if len(kept_handlers) != len([h for h in grp['hooks'] if type(h) is dict]):
+                if kept_handlers:
+                    new_grp = copy.deepcopy(grp)
+                    new_grp['hooks'] = kept_handlers
+                    cleaned.append(new_grp)
+            else:
+                if any(type(h) is not dict for h in grp['hooks']):
+                    raise ValueError('invalid existing hook handler')
+                cleaned.append(grp)
+        handler = {'type': 'command', 'command': cmd, 'timeout': timeout_val}
+        if provider == 'gemini':
+            handler['name'] = 'aps-jualm-lifecycle'
+        entry = {'hooks': [handler]}
+        if event_name == 'SessionStart' and provider != 'gemini':
+            entry['matcher'] = '^(startup|resume|clear|compact|fork)$'
+        elif event_name == 'AfterTool' and provider == 'gemini':
+            entry['matcher'] = '*'
+        cleaned.append(entry)
+        hooks[event_name] = cleaned
     return value
 
 
@@ -137,24 +206,133 @@ def _backups(home):
         raise
 
 
-def install(home, provider, python, dry_run=False):
-    if provider not in PROVIDERS or type(dry_run) is not bool:
+def _install_antigravity_plugin(home, python, state_dir, dry_run=False):
+    if not isinstance(state_dir, str) or not os.path.isabs(state_dir) or '\n' in state_dir or '\0' in state_dir:
+        raise ValueError('absolute JUALM state directory required for antigravity plugin')
+    state_dir = os.path.abspath(state_dir)
+    base_cmd = [python, '-I', '-B', '-m', MODULE, '--provider', 'antigravity', '--state-dir', state_dir]
+
+    def hcmd(ev):
+        return shlex.join(base_cmd + ['--event', ev])
+
+    plugin_manifest = {
+        'name': 'aps-jualm-lifecycle',
+        'displayName': 'APS JUALM Lifecycle & Real-Time GC Receipts',
+        'version': '0.3.0',
+        'description': 'Non-blocking JUALM v1.0 scratch allocation, async in-flight collection, and inline real-time GC receipt injection for Antigravity.',
+    }
+    hooks_doc = {
+        'aps-jualm-lifecycle': {
+            'SessionStart': [{'type': 'command', 'command': hcmd('SessionStart'), 'timeout': 5}],
+            'PreInvocation': [{'type': 'command', 'command': hcmd('PreInvocation'), 'timeout': 5}],
+            'PostToolUse': [
+                {
+                    'matcher': '*',
+                    'hooks': [{'type': 'command', 'command': hcmd('PostToolUse'), 'timeout': 5}],
+                }
+            ],
+            'PostInvocation': [{'type': 'command', 'command': hcmd('PostInvocation'), 'timeout': 5}],
+            'Stop': [{'type': 'command', 'command': hcmd('Stop'), 'timeout': 5}],
+        }
+    }
+    raw_plugin = (json.dumps(plugin_manifest, indent=2, ensure_ascii=True) + '\n').encode('utf-8')
+    raw_hooks = (json.dumps(hooks_doc, indent=2, ensure_ascii=True) + '\n').encode('utf-8')
+
+    result = {
+        'provider': 'antigravity',
+        'status': 'planned' if dry_run else 'configured',
+        'runtime_verified': False,
+        'trust_review_required': False,
+        'backup_name': None,
+        'supported_hooks': list(PROVIDER_JUALM_EVENTS['antigravity']['supported']),
+        'wrapper_required_events': list(PROVIDER_JUALM_EVENTS['antigravity']['wrapper_required']),
+    }
+    if dry_run:
+        return result
+
+    cur = _open_directory(home / '.gemini')
+    bdir = lock = None
+    try:
+        for seg in ('config', 'plugins', 'aps-jualm-lifecycle'):
+            try:
+                os.mkdir(seg, 0o755, dir_fd=cur)
+                os.fsync(cur)
+            except FileExistsError:
+                pass
+            nxt = os.open(seg, DIR_FLAGS, dir_fd=cur)
+            info = os.fstat(nxt)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o022:
+                os.close(nxt)
+                raise ValueError('unsafe antigravity plugin directory')
+            os.close(cur)
+            cur = nxt
+        bdir = _backups(home)
+        lock = os.open('antigravity.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                       0o600, dir_fd=bdir)
+        li = os.fstat(lock)
+        if (not stat.S_ISREG(li.st_mode) or li.st_nlink != 1 or li.st_uid != os.getuid()
+                or stat.S_IMODE(li.st_mode) != 0o600):
+            raise ValueError('unsafe installer lock')
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        before_hooks, hooks_id = _read(cur, 'hooks.json')
+        before_plug, plug_id = _read(cur, 'plugin.json')
+        if before_hooks == raw_hooks and before_plug == raw_plugin:
+            result['status'] = 'unchanged'
+            result['configuration_sha256'] = hashlib.sha256(raw_hooks).hexdigest()
+            return result
+        if before_hooks is not None:
+            bname = 'antigravity-' + uuid.uuid4().hex + '.json'
+            _new_file(bdir, bname, before_hooks)
+            result['backup_name'] = bname
+        stage_plug = '.aps-ag-plug-' + uuid.uuid4().hex + '.json'
+        stage_hooks = '.aps-ag-hooks-' + uuid.uuid4().hex + '.json'
+        _new_file(cur, stage_plug, raw_plugin)
+        os.chmod(stage_plug, 0o644, dir_fd=cur, follow_symlinks=False)
+        _new_file(cur, stage_hooks, raw_hooks)
+        os.chmod(stage_hooks, 0o644, dir_fd=cur, follow_symlinks=False)
+        if _read(cur, 'hooks.json') != (before_hooks, hooks_id) or _read(cur, 'plugin.json') != (before_plug, plug_id):
+            raise ValueError('antigravity plugin changed concurrently; staged evidence retained')
+        os.replace(stage_plug, 'plugin.json', src_dir_fd=cur, dst_dir_fd=cur)
+        os.replace(stage_hooks, 'hooks.json', src_dir_fd=cur, dst_dir_fd=cur)
+        os.fsync(cur)
+        cur_hooks, _ = _read(cur, 'hooks.json')
+        cur_plug, _ = _read(cur, 'plugin.json')
+        if cur_hooks != raw_hooks or cur_plug != raw_plugin:
+            raise ValueError('antigravity plugin read-back mismatch')
+        result['configuration_sha256'] = hashlib.sha256(cur_hooks).hexdigest()
+        return result
+    finally:
+        for fd in (lock, bdir, cur):
+            if fd is not None:
+                os.close(fd)
+
+
+def install(home, provider, python, dry_run=False, *, state_dir=None):
+    if (provider not in PROVIDERS and provider != 'antigravity') or type(dry_run) is not bool:
         raise ValueError('supported provider required')
     home = Path(home)
     # Keep the venv path intact: resolving a Python symlink could lose its venv.
     python = os.path.abspath(python)
     if not os.path.isfile(python) or not os.access(python, os.X_OK):
         raise ValueError('existing executable Python required')
+    if provider == 'antigravity':
+        return _install_antigravity_plugin(home, python, state_dir, dry_run=dry_run)
     directory, filename = PROVIDERS[provider]
     parent = _open_directory(home / directory)
     backup = lock = None
     try:
         before, identity = _read(parent, filename)
         value = {} if before is None else _parse(before)
-        proposed = merged_settings(value, provider, python)
+        if state_dir is not None:
+            proposed = merged_jualm_settings(value, provider, python, os.path.abspath(state_dir))
+        else:
+            proposed = merged_settings(value, provider, python)
         result = {'provider': provider, 'status': 'planned' if dry_run else 'configured',
                   'runtime_verified': False, 'trust_review_required': provider == 'codex',
                   'backup_name': None}
+        if state_dir is not None:
+            result['supported_hooks'] = list(PROVIDER_JUALM_EVENTS[provider]['supported'])
+            result['wrapper_required_events'] = list(PROVIDER_JUALM_EVENTS[provider]['wrapper_required'])
         if proposed == value:
             result['status'] = 'unchanged'
             return result
@@ -200,13 +378,14 @@ def install(home, provider, python, dry_run=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('--provider', choices=tuple(PROVIDERS), required=True)
+    parser.add_argument('--provider', choices=tuple(PROVIDERS) + ('antigravity',), required=True)
     parser.add_argument('--python', required=True)
     parser.add_argument('--home', default=os.fspath(Path.home()))
+    parser.add_argument('--state-dir', help='JUALM broker state dir to configure full JUALM lifecycle hooks')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args(argv)
     try:
-        result = install(args.home, args.provider, args.python, args.dry_run)
+        result = install(args.home, args.provider, args.python, args.dry_run, state_dir=args.state_dir)
     except Exception:
         print('APS hook configuration refused; inspect settings and private backups. No permission or trust override was applied.', file=sys.stderr)
         return 1

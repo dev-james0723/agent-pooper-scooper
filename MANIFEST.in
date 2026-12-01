@@ -6,3 +6,5 @@ include .github/workflows/ci.yml
 
 recursive-include skills *.md
 recursive-include macos *.swift
+prune macos/APSMenuBar/.build
+recursive-include src/agent_pooper_scooper/vendor LICENSE VENDOR_MANIFEST.json *.py

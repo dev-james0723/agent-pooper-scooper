@@ -16,6 +16,13 @@ def _run(args):
             value = autopilot.set_enabled(args.state_dir, action == 'enable')
         elif action in ('hold', 'release'):
             value = autopilot.set_hold(args.state_dir, args.enrollment_id, action == 'hold')
+        elif action == 'diagnose':
+            value = autopilot.diagnose(args.state_dir)
+            code = 0 if value['status'] == 'healthy' else 1
+        elif action == 'prepare-recovery':
+            value = autopilot.prepare_empty_recovery(args.state_dir, args.replacement_state_dir)
+        elif action == 'cutover-recovery':
+            value = autopilot.cutover_empty_recovery(args.state_dir, args.archive_state_dir, enable=args.enable)
         elif action == 'tick':
             value = autopilot.tick(args.state_dir)
         elif action == 'run':
@@ -46,12 +53,17 @@ def _run(args):
 def add_commands(commands):
     parser = commands.add_parser('autopilot', help='new APS capture only; native discovery grants no cleanup authority')
     actions = parser.add_subparsers(dest='autopilot_action', required=True)
-    for name in ('init', 'enable', 'disable', 'status', 'tick', 'run', 'hold', 'release'):
+    for name in ('init', 'enable', 'disable', 'status', 'diagnose', 'prepare-recovery', 'cutover-recovery', 'tick', 'run', 'hold', 'release'):
         command = actions.add_parser(name)
         command.add_argument('--state-dir', required=True)
         command.set_defaults(func=_run)
         if name == 'init':
             command.add_argument('--retention-seconds', type=int, default=86400)
+        if name == 'prepare-recovery':
+            command.add_argument('--replacement-state-dir', required=True)
+        if name == 'cutover-recovery':
+            command.add_argument('--archive-state-dir', required=True)
+            command.add_argument('--enable', action='store_true')
         if name in ('hold', 'release'):
             command.add_argument('--enrollment-id', required=True)
         if name == 'run':

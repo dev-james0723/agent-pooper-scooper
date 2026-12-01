@@ -171,6 +171,21 @@ Illustrative numbers only — no cleanup has occurred:
 
 A real report must distinguish file sizes from actual reclaimed SSD capacity (which APFS snapshots, clones, hard links, Trash and concurrent writes can affect).
 
+## In-flight managed artifact GC — experimental feature branch
+
+A cooperating producer may now call `ProducerClient.seal_disposable(id)` after
+verifying its downstream checkpoint. An exact broker-owned disposable artifact
+can be collected **while the task remains active**, but only after the last
+broker-registered consumer claim releases, a grace period, reviewed owner plan,
+and existing identity/authority safeguards. Other task artifacts remain usable.
+
+`InflightCollector` provides an optional bounded event-driven owner-side loop.
+**Default is dry-run.** It can execute only for explicitly enrolled task IDs
+in an isolated, newly created APS store with trusted-owner opt-in; native AC,
+Codex, Claude, other live worktrees and historic caches are **not enrolled**.
+See [the in-flight safety and pilot contract](docs/INFLIGHT_GC.md).
+Do not infer production deployment or global automatic cleanup from the skill.
+
 ## Safety contract
 
 1. **Observe-only by default.** Unknown owner, file identity, task state, or lease means **keep**.

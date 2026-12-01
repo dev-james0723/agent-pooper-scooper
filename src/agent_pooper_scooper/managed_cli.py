@@ -187,7 +187,17 @@ def run(args):
                 _emit(args, reconcile)
             elif action == "status":
                 result = owner.pending_operations()
-                _emit(args, lambda: {"pending_count": len(result)} if args.public else {"pending_operations": result})
+                scope_reviews = owner.pending_inflight_scope_reviews()
+                if args.public:
+                    summary = {"pending_count": len(result)}
+                    if scope_reviews:
+                        summary["pending_owner_review_count"] = len(scope_reviews)
+                    _emit(args, lambda: summary)
+                else:
+                    summary = {"pending_operations": result}
+                    if scope_reviews:
+                        summary["pending_inflight_scope_reviews"] = scope_reviews
+                    _emit(args, lambda: summary)
         return 0
     except Exception:
         # Do not retain/chase raw third-party or input exceptions. Durable

@@ -29,9 +29,9 @@ def _absolute(path):
     return value
 
 
-def install(aps, state_dir, launch_agents, *, no_start=True, platform=None):
+def install(aps, state_dir, launch_agents, *, no_start=True, platform=None, replace_existing=False):
     aps, state_dir, launch_agents = map(_absolute, (aps, state_dir, launch_agents))
-    if type(no_start) is not bool:
+    if type(no_start) is not bool or type(replace_existing) is not bool:
         raise ValueError('explicit start mode required')
     if not no_start and (platform or sys.platform) != 'darwin':
         raise ValueError('launchd requires macOS')
@@ -70,6 +70,7 @@ def install(aps, state_dir, launch_agents, *, no_start=True, platform=None):
         raw = plistlib.dumps(configuration, sort_keys=True)
         name = LABEL + '.plist'
         exists = False
+        replaced = False
         try:
             target = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
         except FileNotFoundError:
@@ -77,10 +78,31 @@ def install(aps, state_dir, launch_agents, *, no_start=True, platform=None):
         if target is not None:
             with os.fdopen(target, 'rb') as stream:
                 autopilot._private(os.fstat(stream.fileno()))
-                if stream.read(65537) != raw:
-                    raise ValueError('unknown service destination refused')
-            exists = True
-        else:
+                existing_raw = stream.read(65537)
+                if existing_raw != raw:
+                    if not replace_existing:
+                        raise ValueError('unknown service destination refused')
+                    replaced = True
+                else:
+                    exists = True
+        if replaced:
+            if not no_start:
+                subprocess.run(['/bin/launchctl', 'bootout', 'gui/' + str(os.getuid()) + '/' + LABEL],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=10, check=False)
+            stage_name = '.' + name + '.stage'
+            try:
+                os.unlink(stage_name, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+            stfd = os.open(stage_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
+            with os.fdopen(stfd, 'wb') as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(stage_name, name, src_dir_fd=directory, dst_dir_fd=directory)
+            os.fsync(directory)
+        elif not exists:
             target = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
             with os.fdopen(target, 'wb') as stream:
                 stream.write(raw)
@@ -95,7 +117,8 @@ def install(aps, state_dir, launch_agents, *, no_start=True, platform=None):
                                     timeout=10, check=False)
             if result.returncode != 0:
                 raise ValueError('service start refused or uncertain; inspect launchctl')
-        return {'status': 'already_installed' if exists else 'installed', 'label': LABEL,
+        status_label = 'replaced' if replaced else ('already_installed' if exists else 'installed')
+        return {'status': status_label, 'label': LABEL,
                 'interval_seconds': 60, 'version': __version__, 'start_requested': not no_start}
     finally:
         if directory is not None:
@@ -109,9 +132,11 @@ def main(argv=None):
     parser.add_argument('--state-dir', required=True)
     parser.add_argument('--launch-agents', default=str(Path.home() / 'Library/LaunchAgents'))
     parser.add_argument('--no-start', action='store_true')
+    parser.add_argument('--replace-existing', action='store_true')
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(install(args.aps, args.state_dir, args.launch_agents, no_start=args.no_start)))
+        print(json.dumps(install(args.aps, args.state_dir, args.launch_agents,
+                                 no_start=args.no_start, replace_existing=args.replace_existing)))
         return 0
     except Exception:
         print(json.dumps({'error': 'Autopilot installation refused or uncertain; inspect state and launchd before retrying.'}))

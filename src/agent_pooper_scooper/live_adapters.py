@@ -4,6 +4,8 @@ Kynlo has no guessed HTTP endpoint or executable here. A trusted host supplies
 its documented tool-call callback, or an explicitly configured APS JSON bridge.
 Notifications persist intent before dispatch; ambiguous effects are not retried.
 """
+from __future__ import annotations
+
 import json
 import io
 import math
@@ -409,3 +411,182 @@ class KynloNotificationAdapter:
             body.update(status="provider_acknowledged", at=authority._iso())
             self._update(operation_id, payload_hash, body)
         return self._receipt(body)
+
+
+class AgentesChatBrokerAdapter:
+    """AC ADR 0214 native broker isolation and receipt bridge (no double collection)."""
+
+    STATE_MAP = {
+        "created": "REGISTERED",
+        "writing": "WRITING",
+        "sealed": "SEALED",
+        "released": "WAITING_REFS",
+        "reserved": "RESERVED",
+        "deleted": "VERIFIED_REMOVED",
+        "review": "REVIEW",
+        "protected": "KEEP",
+        "kept": "KEEP",
+        "unknown": "REVIEW",
+    }
+
+    def __init__(self, broker):
+        self.broker = broker
+
+    def register_scope_root(self, scope_path: str) -> dict:
+        """Mark an AC storage_scopes folder as owned by AC so APS JUALM never collects it."""
+        return self.broker.register_ac_owned_root(scope_path)
+
+    def translate_cleanup_receipt(self, notice: dict) -> dict:
+        """Convert an AC ADR 0214 cleanup_receipt notice into unified JUALM receipt envelope."""
+        from . import jualm
+
+        if not isinstance(notice, dict) or not isinstance(notice.get("receiptId"), str):
+            raise LiveAdapterError("invalid_ac_receipt_notice")
+        unlinked_count = int(notice.get("unlinkedCount", 0))
+        unlinked_logical = int(notice.get("unlinkedLogicalBytes", 0))
+        review_count = int(notice.get("reviewCount", 0))
+        status = (
+            "ACTIVE_REMOVED"
+            if unlinked_count > 0
+            else ("RETAINED_WITH_REVIEW" if review_count > 0 else "ACTIVE_NOOP_OR_RETAINED")
+        )
+        body = {
+            "schema": "jualm.cleanup-receipt.v1",
+            "schema_version": 1,
+            "receipt_id": notice["receiptId"],
+            "op_id": notice.get("operationId") or notice["receiptId"],
+            "timestamp": authority._iso(),
+            "trigger": "ac_native_files_gc",
+            "task_id": notice.get("taskId") or "ac-task",
+            "session_id": notice.get("sessionId") or "ac-session",
+            "producer_id": notice.get("agentName") or "ac-agent",
+            "provider": "ac",
+            "status": status,
+            "generated": {
+                "count": int(notice.get("createdCount", 0)),
+                "logical_bytes": int(notice.get("createdLogicalBytes", 0)),
+                "allocated_bytes": int(notice.get("createdAllocatedBytes", 0)),
+            },
+            "verified_removed": {
+                "count": unlinked_count,
+                "logical_bytes": unlinked_logical,
+                "allocated_bytes": int(notice.get("unlinkedAllocatedBytes", unlinked_logical)),
+            },
+            "retained": {
+                "count": int(notice.get("retainedCount", 0)),
+                "logical_bytes": int(notice.get("retainedLogicalBytes", 0)),
+                "by_reason": dict(notice.get("retainedReasons") or {}),
+            },
+            "unknown": {
+                "count": review_count,
+                "bytes": int(notice.get("reviewLogicalBytes", 0)),
+                "completeness": "ac_adr0214_native",
+            },
+            "capacity": {
+                "free_delta_bytes": notice.get("freeSpaceDeltaBytes"),
+            },
+            "sample_basenames": list(notice.get("sampleBasenames") or [])[:5],
+        }
+        body["formatted_receipt"] = jualm.format_gc_receipt(body)
+        return body
+
+
+class KynloLifecycleAdapter:
+    """Kynlo desktop/browser scratch lifecycle and deduplicated mission receipt adapter."""
+
+    def __init__(self, broker, *, call, device_id: str, mission_id: str, handle: str | None = None):
+        self.broker = broker
+        self.call = call
+        self.device_id = _managed_id(device_id)
+        self.mission_id = _managed_id(mission_id)
+        self.observer = KynloStateAdapter(call, device_id, mission_id, handle)
+
+    def start_mission_scratch(self, *, session_id: str, budget_bytes: int | None = None) -> dict:
+        alloc = self.broker.allocate_task_scratch(
+            task_id=self.mission_id,
+            session_id=session_id,
+            producer_id=f"kynlo-{self.device_id}",
+            provider="kynlo",
+            budget_bytes=budget_bytes,
+        )
+        browser = self.broker.prepare_browser_context(session_id)
+        alloc["browser"] = browser
+        return alloc
+
+    def register_and_seal_capture(
+        self,
+        *,
+        session_id: str,
+        path: str,
+        regeneration_ref: str = "regen:kynlo-ui-capture",
+    ) -> str:
+        pid = f"kynlo-{self.device_id}"
+        reg = self.broker.publish_event(
+            event_type="register",
+            event_id="kyn_reg_" + uuid.uuid4().hex[:16],
+            producer_id=pid,
+            task_id=self.mission_id,
+            session_id=session_id,
+            provider="kynlo",
+            path=path,
+            role="scratch",
+            regeneration_ref=regeneration_ref,
+        )
+        aid = reg["artifact_id"]
+        self.broker.publish_event(
+            event_type="seal",
+            event_id="kyn_seal_" + uuid.uuid4().hex[:16],
+            producer_id=pid,
+            task_id=self.mission_id,
+            session_id=session_id,
+            provider="kynlo",
+            artifact_id=aid,
+        )
+        return aid
+
+    def checkpoint_and_notify(self, *, session_id: str) -> dict:
+        obs = self.observer.observe_mission()
+        pid = f"kynlo-{self.device_id}"
+        if obs["identity_verified"] and obs["status"] in ("active", "terminal_observed"):
+            self.broker.publish_event(
+                event_type="checkpoint_verified",
+                event_id="kyn_chk_" + uuid.uuid4().hex[:16],
+                producer_id=pid,
+                task_id=self.mission_id,
+                session_id=session_id,
+                provider="kynlo",
+            )
+        sweep = self.broker.sweep(trigger="kynlo_checkpoint", session_id=session_id)
+        delivered = self.deliver_pending_notices(session_id=session_id)
+        return {"observation": obs, "sweep": sweep, "delivery": delivered}
+
+    def deliver_pending_notices(self, *, session_id: str) -> dict:
+        pending = self.broker.drain_outbox(session_id=session_id, mark_delivered=False)
+        delivered_ids = []
+        for item in pending:
+            params = {
+                "deviceId": self.device_id,
+                "missionId": self.mission_id,
+                "title": "JUALM GC Receipt",
+                "message": item["formatted_text"],
+            }
+            res = None
+            try:
+                if callable(self.call):
+                    res = self.call("notify", params)
+            except Exception:
+                res = None
+            if _ack(res):
+                with self.broker._tx() as conn:
+                    conn.execute(
+                        "UPDATE outbox SET state='delivered', attempts=attempts+1, delivered_at=? WHERE receipt_id=?",
+                        (authority._iso(), item["receipt_id"]),
+                    )
+                delivered_ids.append(item["receipt_id"])
+            else:
+                with self.broker._tx() as conn:
+                    conn.execute(
+                        "UPDATE outbox SET state='unknown', attempts=attempts+1 WHERE receipt_id=?",
+                        (item["receipt_id"],),
+                    )
+        return {"delivered_count": len(delivered_ids), "receipt_ids": delivered_ids}
