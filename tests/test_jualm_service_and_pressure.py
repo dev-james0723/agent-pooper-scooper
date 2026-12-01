@@ -389,6 +389,82 @@ class JualmServiceAndPressureTests(unittest.TestCase):
         res2 = install_agent_hooks.install(fake_home, "antigravity", sys.executable, state_dir=str(self.broker.state_dir))
         self.assertEqual(res2["status"], "unchanged")
 
+    def test_apfs_external_ssd_reboot_st_dev_reconcile_preserves_pressure_and_gc_and_rejects_tamper(self):
+        gib = 1024 ** 3
+        r_ext = self.broker.grant_root(str(self.ext_root), label="ext4tb", is_external=True, max_task_bytes=2 * gib)
+        self.broker.run_root_canary(r_ext["root_id"])
+        self.broker.configure_pressure_policy(target_free_bytes=500 * gib, hysteresis_bytes=25 * gib)
+
+        alloc = self.broker.allocate_task_scratch(
+            task_id="t-reb", session_id="s-reb", producer_id="prod-reb", provider="antigravity"
+        )
+        disp = Path(alloc["scratch_dir"]) / "pre-reboot-scratch.bin"
+        disp.write_bytes(b"pre-reboot-disposable-payload" * 16)
+        aid = self.broker.publish_event(
+            event_type="register",
+            event_id="reb-reg",
+            producer_id="prod-reb",
+            task_id="t-reb",
+            session_id="s-reb",
+            provider="antigravity",
+            path=str(disp),
+            role="scratch",
+            regeneration_ref="regen:reboot",
+        )["artifact_id"]
+        self.broker.publish_event(
+            event_type="seal",
+            event_id="reb-seal",
+            producer_id="prod-reb",
+            task_id="t-reb",
+            session_id="s-reb",
+            provider="antigravity",
+            artifact_id=aid,
+        )
+        self.broker.publish_event(
+            event_type="checkpoint_verified",
+            event_id="reb-chk",
+            producer_id="prod-reb",
+            task_id="t-reb",
+            session_id="s-reb",
+            provider="antigravity",
+            artifact_id=aid,
+        )
+
+        # Simulate pre-reboot st_dev=16777242 vs current post-reboot st_dev on external SSD while ino + .jualm-root.json match
+        with self.broker._tx() as conn:
+            conn.execute(
+                "UPDATE roots SET dev=dev-1, volume_id='apfs:[16777242, 26]' WHERE root_id=?",
+                (r_ext["root_id"],),
+            )
+            conn.execute(
+                "UPDATE artifacts SET dev=dev-1, volume_id='apfs:[16777242, 26]' WHERE artifact_id=?",
+                (aid,),
+            )
+
+        def fake_usage(path):
+            if str(path).startswith(str(self.ext_root)):
+                return {"device": 2, "free_bytes": 1065 * gib, "total_bytes": 4000 * gib}
+            return {"device": 1, "free_bytes": 120 * gib, "total_bytes": 2000 * gib}
+
+        with mock.patch.object(disk, "volume_usage", side_effect=fake_usage):
+            pres = self.broker.evaluate_pressure()
+            self.assertEqual(pres["mode"], "pressure_elevated")
+            self.assertTrue(pres["external_ssd_available"])
+            sw = self.broker.sweep(trigger="post_reboot_sweep", session_id="s-reb")
+            self.assertEqual(sw["removed_count"], 1)
+            self.assertFalse(disp.exists())
+
+        # Tampered root (wrong ino) MUST NOT reconcile and MUST fail closed!
+        with self.broker._tx() as conn:
+            conn.execute(
+                "UPDATE roots SET dev=dev-1, ino=ino+999 WHERE root_id=?",
+                (r_ext["root_id"],),
+            )
+        with mock.patch.object(disk, "volume_usage", side_effect=fake_usage):
+            pres_tamper = self.broker.evaluate_pressure()
+            self.assertEqual(pres_tamper["mode"], "unknown_volume_conservative")
+            self.assertFalse(pres_tamper["external_ssd_available"])
+
 
 if __name__ == "__main__":
     unittest.main()

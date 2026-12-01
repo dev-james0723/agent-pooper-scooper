@@ -910,10 +910,68 @@ class JualmBroker:
         finally:
             os.close(fd)
 
+    def _reconcile_reboot_mount_identities(self, conn: sqlite3.Connection) -> None:
+        """Reconcile dynamic OS/XNU st_dev and f_fsid shifts across reboots ONLY when
+        O_NOFOLLOW directory inode, owner_uid, fstype, and private single-link .jualm-root.json
+        root_id all match the enrolled root."""
+        rows = conn.execute("SELECT * FROM roots WHERE ac_owned=0 AND paused=0").fetchall()
+        for r in rows:
+            try:
+                rfd, rst = _open_root_nofollow(r["path"])
+            except JualmError:
+                continue
+            try:
+                if rst.st_ino != r["ino"] or rst.st_uid != r["owner_uid"] or rst.st_uid != os.getuid():
+                    continue
+                obs = executor_platform.observe(rfd, r["path"])
+                new_vol_id = f"{obs['fstype']}:{obs['mount_id']}"
+                if rst.st_dev == r["dev"] and new_vol_id == r["volume_id"]:
+                    continue
+                old_fstype = str(r["volume_id"]).split(":", 1)[0]
+                if obs["fstype"] != old_fstype:
+                    continue
+                try:
+                    mfd = os.open(ROOT_MARKER_FILENAME, _FILE_FLAGS, dir_fd=rfd)
+                except OSError:
+                    continue
+                try:
+                    mst = os.fstat(mfd)
+                    if (
+                        not stat.S_ISREG(mst.st_mode)
+                        or mst.st_uid != r["owner_uid"]
+                        or mst.st_nlink != 1
+                        or (stat.S_IMODE(mst.st_mode) & 0o077) != 0
+                        or mst.st_dev != rst.st_dev
+                        or mst.st_size > 4096
+                    ):
+                        continue
+                    raw_marker = os.read(mfd, 4097)
+                finally:
+                    os.close(mfd)
+                if len(raw_marker) > 4096:
+                    continue
+                marker = json.loads(raw_marker.decode("utf-8"))
+                if not isinstance(marker, dict) or marker.get("root_id") != r["root_id"]:
+                    continue
+                conn.execute(
+                    "UPDATE roots SET dev=?, volume_id=? WHERE root_id=? AND ino=? AND owner_uid=?",
+                    (rst.st_dev, new_vol_id, r["root_id"], r["ino"], r["owner_uid"]),
+                )
+                conn.execute(
+                    "UPDATE artifacts SET dev=?, volume_id=? "
+                    "WHERE root_id=? AND dev=? AND state NOT IN ('VERIFIED_REMOVED')",
+                    (rst.st_dev, new_vol_id, r["root_id"], r["dev"]),
+                )
+            except Exception:
+                continue
+            finally:
+                os.close(rfd)
+
     def run_root_canary(self, root_id: str) -> dict:
         """Execute an isolated two-producer + foreign-lease + fenced-unlink canary inside root_id."""
         _check_id(root_id, "root_id")
         with self._tx() as conn:
+            self._reconcile_reboot_mount_identities(conn)
             row = conn.execute("SELECT * FROM roots WHERE root_id=?", (root_id,)).fetchone()
             if row is None or row["ac_owned"]:
                 raise JualmError("unknown_or_foreign_root", root_id)
@@ -979,6 +1037,8 @@ class JualmBroker:
 
     def evaluate_pressure(self, probe_path: str | None = None) -> dict:
         with self._tx() as conn:
+            if probe_path is None:
+                self._reconcile_reboot_mount_identities(conn)
             pol = self._get_policy(conn, "pressure_policy")
             roots = [dict(r) for r in conn.execute("SELECT * FROM roots WHERE paused=0 AND ac_owned=0").fetchall()]
 
@@ -1730,6 +1790,7 @@ class JualmBroker:
             retained_reasons[reason] = retained_reasons.get(reason, 0) + 1
 
         with self._tx() as conn:
+            self._reconcile_reboot_mount_identities(conn)
             gpause = self._get_policy(conn, "global_pause").get("paused", False)
             roots_map = {r["root_id"]: dict(r) for r in conn.execute("SELECT * FROM roots").fetchall()}
             sessions_map = {s["session_id"]: dict(s) for s in conn.execute("SELECT * FROM sessions").fetchall()}
