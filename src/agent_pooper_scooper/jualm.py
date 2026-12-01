@@ -702,7 +702,7 @@ class JualmBroker:
         return None
 
     @contextmanager
-    def _tx(self, timeout: float = 5.0):
+    def _tx(self, timeout: float = 15.0):
         deadline = time.monotonic() + timeout
         if not self._mutex.acquire(timeout=timeout):
             raise JualmError("broker_mutex_timeout")
@@ -1333,6 +1333,8 @@ class JualmBroker:
             eff_run_id = run_id or (sess["run_id"] if sess is not None else session_id)
             now_iso = _utc_now()
             now_ts = time.time()
+            if event_type in ("register", "write_open", "seal"):
+                self._reconcile_reboot_mount_identities(conn)
 
             if event_type == "register":
                 if not path or role not in ROLES:

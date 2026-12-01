@@ -1,10 +1,9 @@
 name: Safety and tests
 
+# Hosted GitHub Actions automatic triggers are disabled per owner Local CI policy;
+# run `python3 tools/local_ci.py --repo .` locally before merge/release.
 on:
-  pull_request:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
 
 permissions:
   contents: read
