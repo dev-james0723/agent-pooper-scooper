@@ -22,6 +22,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -101,6 +102,7 @@ def _run_case_sensitive_apfs_planner_tests(repo: Path, python_exe: str, work_dir
         timeout=60,
     )
     attached_dev = None
+    inner_exc = False
     try:
         att = subprocess.run(
             ["hdiutil", "attach", "-nobrowse", "-mountpoint", str(mnt), "-plist", str(dmg)],
@@ -137,15 +139,105 @@ def _run_case_sensitive_apfs_planner_tests(repo: Path, python_exe: str, work_dir
             raise RuntimeError("case_sensitive_apfs_tests_unexpectedly_skipped")
         res["seconds"] = round(time.monotonic() - t0, 3)
         return res
+    except BaseException:
+        inner_exc = True
+        raise
     finally:
-        target = attached_dev or str(mnt)
-        subprocess.run(
-            ["hdiutil", "detach", target, "-force"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=30,
-            check=False,
+        detach_targets = [t for t in (attached_dev, str(mnt)) if t]
+        for target in detach_targets:
+            det = subprocess.run(
+                ["hdiutil", "detach", target, "-force"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            if det.returncode == 0 and not os.path.ismount(mnt):
+                break
+        if os.path.ismount(mnt) and not inner_exc:
+            raise RuntimeError(f"case_sensitive_apfs_detach_failed:{mnt}")
+
+
+def _safe_extract_tar(archive: Path, dest: Path) -> Path:
+    dest_resolved = dest.resolve()
+    dest_resolved.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with tarfile.open(archive, "r:gz") as tf:
+        members = tf.getmembers()
+        for member in members:
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                raise RuntimeError(f"unsafe_sdist_member_type:{member.name}")
+            if not member.name or member.name.startswith("/") or ".." in Path(member.name).parts:
+                raise RuntimeError(f"unsafe_sdist_member_path:{member.name}")
+            target = (dest_resolved / member.name).resolve()
+            try:
+                target.relative_to(dest_resolved)
+            except ValueError:
+                raise RuntimeError(f"unsafe_sdist_escape:{member.name}") from None
+        for member in members:
+            if member.isdir():
+                (dest_resolved / member.name).mkdir(parents=True, exist_ok=True)
+            elif member.isreg():
+                out_path = dest_resolved / member.name
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                src_stream = tf.extractfile(member)
+                if src_stream is None:
+                    raise RuntimeError(f"unreadable_sdist_member:{member.name}")
+                with src_stream:
+                    out_path.write_bytes(src_stream.read())
+    roots = [p for p in dest_resolved.iterdir() if p.is_dir()]
+    if len(roots) != 1:
+        raise RuntimeError("expected_single_sdist_root")
+    return roots[0]
+
+
+def build_sdist_and_wheel_offline(
+    src_copy: Path,
+    dist_dir: Path,
+    builder_py: str,
+    work_dir: Path,
+) -> tuple[Path, Path, list[dict]]:
+    pack_steps: list[dict] = []
+    # Run sdist and wheel in separate subprocesses because older setuptools (e.g. 58.x)
+    # mutates sys.argv[1] in-place inside setuptools.build_meta.
+    pack_steps.append(
+        _run_step(
+            "build_sdist_offline",
+            [
+                builder_py,
+                "-I",
+                "-B",
+                "-c",
+                "import setuptools.build_meta as bm, sys; print(bm.build_sdist(sys.argv[1]))",
+                str(dist_dir),
+            ],
+            cwd=src_copy,
+            timeout=120,
         )
+    )
+    sdists = sorted(dist_dir.glob("*.tar.gz"))
+    if len(sdists) != 1:
+        raise RuntimeError("expected_single_built_sdist")
+    built_sdist = sdists[0]
+    sdist_src = _safe_extract_tar(built_sdist, work_dir / "sdist-unpack")
+    pack_steps.append(
+        _run_step(
+            "build_wheel_from_sdist_offline",
+            [
+                builder_py,
+                "-I",
+                "-B",
+                "-c",
+                "import setuptools.build_meta as bm, sys; print(bm.build_wheel(sys.argv[1]))",
+                str(dist_dir),
+            ],
+            cwd=sdist_src,
+            timeout=120,
+        )
+    )
+    wheels = sorted(dist_dir.glob("*.whl"))
+    if len(wheels) != 1:
+        raise RuntimeError("expected_single_built_wheel")
+    return built_sdist, wheels[0], pack_steps
 
 
 def run_local_ci(
@@ -209,28 +301,10 @@ def run_local_ci(
             src_copy,
             ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".build"),
         )
-        steps.append(
-            _run_step(
-                "build_sdist_and_wheel_offline",
-                [
-                    builder_py,
-                    "-I",
-                    "-B",
-                    "-c",
-                    (
-                        "import setuptools.build_meta as bm, sys; "
-                        "bm.build_sdist(sys.argv[1]); bm.build_wheel(sys.argv[1])"
-                    ),
-                    str(dist_dir),
-                ],
-                cwd=src_copy,
-                timeout=120,
-            )
+        _built_sdist, built_wheel, pack_steps = build_sdist_and_wheel_offline(
+            src_copy, dist_dir, builder_py, tmp_root
         )
-        wheels = sorted(dist_dir.glob("*.whl"))
-        if len(wheels) != 1:
-            raise RuntimeError("expected_single_built_wheel")
-        built_wheel = wheels[0]
+        steps.extend(pack_steps)
         wheel_sha256 = hashlib.sha256(built_wheel.read_bytes()).hexdigest()
 
         rt_dir = tmp_root / "aps-runtime"

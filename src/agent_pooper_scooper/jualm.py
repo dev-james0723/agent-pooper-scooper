@@ -646,6 +646,7 @@ INDEX_SQL_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at);",
     "CREATE INDEX IF NOT EXISTS idx_ops_state_created ON ops(state, created_at);",
     "CREATE INDEX IF NOT EXISTS idx_ops_artifact_action ON ops(artifact_id, action, state);",
+    "CREATE INDEX IF NOT EXISTS idx_ops_artifact_state ON ops(artifact_id, state);",
     "CREATE INDEX IF NOT EXISTS idx_outbox_session_state ON outbox(session_id, state);",
     "CREATE INDEX IF NOT EXISTS idx_receipts_created_at ON receipts(created_at);",
 )
@@ -721,12 +722,14 @@ class JualmBroker:
     def _ensure_indexes(self, conn: sqlite3.Connection) -> None:
         if self._indexes_ensured:
             return
-        if (
-            conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_receipts_created_at'"
-            ).fetchone()
-            is None
-        ):
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        if "scan_truncated" not in cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN scan_truncated INTEGER NOT NULL DEFAULT 0")
+        idx_names = {
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        if "idx_receipts_created_at" not in idx_names or "idx_ops_artifact_state" not in idx_names:
             for stmt in INDEX_SQL_STATEMENTS:
                 conn.execute(stmt)
         self._indexes_ensured = True
@@ -1428,11 +1431,14 @@ class JualmBroker:
                     if prev_maker != producer_id and not prev_maker.startswith("auto:"):
                         raise JualmError("register_maker_conflict")
                     next_maker = producer_id if not producer_id.startswith("auto:") else prev_maker
+                    upd_state = "KEEP" if existing_art["pinned"] else initial_state
+                    upd_reason = "pinned" if existing_art["pinned"] else keep_reason
                     conn.execute(
                         "UPDATE artifacts SET task_id=?, run_id=?, session_id=?, producer_id=?, provider=?, role=?, "
                         "dev=?, inode=?, size=?, mtime_ns=?, ctime_ns=?, sha256=?, "
                         "generation=?, version=version+1, logical_bytes=?, allocated_bytes=?, regeneration_ref=?, "
-                        "verified_copy_digest=?, state=?, keep_reason=?, updated_at=? WHERE artifact_id=?",
+                        "verified_copy_digest=?, checkpoint_verified=0, sealed_at=NULL, state=?, keep_reason=?, updated_at=? "
+                        "WHERE artifact_id=?",
                         (
                             task_id,
                             eff_run_id,
@@ -1451,8 +1457,8 @@ class JualmBroker:
                             alloc_bytes,
                             regeneration_ref,
                             verified_copy_digest,
-                            initial_state,
-                            keep_reason,
+                            upd_state,
+                            upd_reason,
                             now_iso,
                             aid,
                         ),
@@ -1505,14 +1511,18 @@ class JualmBroker:
                 art = self._require_art(conn, artifact_id)
                 if art["producer_id"] != producer_id:
                     raise JualmError("write_open_not_maker")
+                if art["state"] in ("VERIFIED_REMOVED", "QUARANTINED", "REVIEW"):
+                    raise JualmError("artifact_not_writable")
                 lid = lease_id or ("lease_w_" + uuid.uuid4().hex[:16])
                 conn.execute(
                     "INSERT INTO leases VALUES(?,?,?,?,?,?,?,?,'active')",
                     (lid, art["artifact_id"], producer_id, session_id, "write", gen, now_ts, now_ts + ttl_seconds),
                 )
+                next_write_state = "KEEP" if art["pinned"] else "WRITING"
                 conn.execute(
-                    "UPDATE artifacts SET state='WRITING', sealed_at=NULL, version=version+1, updated_at=? WHERE artifact_id=?",
-                    (now_iso, art["artifact_id"]),
+                    "UPDATE artifacts SET state=?, sealed_at=NULL, checkpoint_verified=0, version=version+1, updated_at=? "
+                    "WHERE artifact_id=?",
+                    (next_write_state, now_iso, art["artifact_id"]),
                 )
                 result = {"status": "writing", "artifact_id": art["artifact_id"], "lease_id": lid}
 
@@ -1520,7 +1530,12 @@ class JualmBroker:
                 art = self._require_art(conn, artifact_id)
                 if art["producer_id"] != producer_id:
                     raise JualmError("seal_requires_maker")
-                if art["role"] not in DISPOSABLE_ROLES or art["pinned"]:
+                if art["role"] not in DISPOSABLE_ROLES or art["pinned"] or art["state"] in (
+                    "VERIFIED_REMOVED",
+                    "QUARANTINED",
+                    "KEEP",
+                    "REVIEW",
+                ):
                     raise JualmError("seal_refused_for_protected_or_pinned")
                 open_write = conn.execute(
                     "SELECT 1 FROM leases WHERE artifact_id=? AND kind='write' AND state='active'",
@@ -1644,7 +1659,12 @@ class JualmBroker:
                 if not owner_authorized:
                     raise JualmError("unpin_requires_owner_authorization")
                 art = self._require_art(conn, artifact_id)
-                next_st = "SEALED" if art["sealed_at"] and art["role"] in DISPOSABLE_ROLES else "KEEP"
+                if art["state"] in ("VERIFIED_REMOVED", "QUARANTINED", "REVIEW"):
+                    raise JualmError("artifact_not_unpinnable")
+                if art["sealed_at"] and art["role"] in DISPOSABLE_ROLES:
+                    next_st = "WAITING_REFS" if self._has_open_claims(conn, art["artifact_id"]) else "SEALED"
+                else:
+                    next_st = "KEEP"
                 conn.execute(
                     "UPDATE artifacts SET pinned=0, state=?, keep_reason='', version=version+1, updated_at=? WHERE artifact_id=?",
                     (next_st, now_iso, art["artifact_id"]),
@@ -1863,12 +1883,19 @@ class JualmBroker:
                 non_actionable_rows = conn.execute(
                     "SELECT "
                     "(CASE WHEN r.root_id IS NULL OR r.ac_owned != 0 OR r.canary_verified = 0 OR r.paused != 0 THEN 1 ELSE 0 END) AS root_blocked, "
-                    "a.state, a.pinned, a.role, a.keep_reason, COUNT(*) AS cnt "
+                    "(CASE WHEN a.state = 'RESERVED' OR EXISTS ("
+                    "  SELECT 1 FROM ops o WHERE o.artifact_id = a.artifact_id AND o.state IN ('intent','unknown')"
+                    ") THEN 1 ELSE 0 END) AS has_pending_op, "
+                    "a.state, a.pinned, a.role, a.keep_reason, "
+                    "(CASE WHEN a.sealed_at IS NULL THEN 1 ELSE 0 END) AS is_unsealed, "
+                    "COUNT(*) AS cnt "
                     "FROM artifacts a LEFT JOIN roots r ON a.root_id = r.root_id "
                     f"WHERE a.state NOT IN ('VERIFIED_REMOVED','QUARANTINED'){scope_filter} "
                     "AND (r.root_id IS NULL OR r.ac_owned != 0 OR r.canary_verified = 0 OR r.paused != 0 "
-                    "     OR a.state = 'REVIEW' OR a.pinned != 0 OR a.role NOT IN ('scratch','derived')) "
-                    "GROUP BY root_blocked, a.state, a.pinned, a.role, a.keep_reason",
+                    "     OR a.state NOT IN ('SEALED','ELIGIBLE','WAITING_REFS') OR a.sealed_at IS NULL "
+                    "     OR a.pinned != 0 OR a.role NOT IN ('scratch','derived') "
+                    "     OR EXISTS (SELECT 1 FROM ops o WHERE o.artifact_id = a.artifact_id AND o.state IN ('intent','unknown'))) "
+                    "GROUP BY root_blocked, has_pending_op, a.state, a.pinned, a.role, a.keep_reason, is_unsealed",
                     scope_params,
                 ).fetchall()
                 for srow in non_actionable_rows:
@@ -1879,21 +1906,27 @@ class JualmBroker:
                         bump_reason(srow["keep_reason"] or "review_required", cnt)
                     elif srow["pinned"]:
                         bump_reason("pinned", cnt)
-                    else:
+                    elif srow["role"] not in DISPOSABLE_ROLES:
                         bump_reason(f"role_{srow['role']}", cnt)
+                    elif srow["has_pending_op"]:
+                        bump_reason("pending_op_reconcile_required", cnt)
+                    elif srow["state"] == "KEEP":
+                        bump_reason(srow["keep_reason"] or "retained_keep", cnt)
+                    elif srow["is_unsealed"] or srow["state"] in ("REGISTERED", "WRITING"):
+                        bump_reason("unsealed", cnt)
+                    else:
+                        bump_reason(srow["keep_reason"] or f"state_{srow['state']}", cnt)
 
                 candidates = conn.execute(
                     "SELECT a.* FROM artifacts a JOIN roots r ON a.root_id = r.root_id "
-                    f"WHERE a.state NOT IN ('VERIFIED_REMOVED','QUARANTINED','REVIEW'){scope_filter} "
+                    f"WHERE a.state IN ('SEALED','ELIGIBLE','WAITING_REFS'){scope_filter} "
+                    "AND a.sealed_at IS NOT NULL "
                     "AND a.pinned = 0 AND a.role IN ('scratch','derived') "
                     "AND r.ac_owned = 0 AND r.canary_verified = 1 AND r.paused = 0 "
+                    "AND NOT EXISTS (SELECT 1 FROM ops o WHERE o.artifact_id = a.artifact_id AND o.state IN ('intent','unknown')) "
                     "ORDER BY "
-                    "CASE "
-                    "  WHEN a.sealed_at IS NOT NULL AND a.checkpoint_verified = 1 AND a.state IN ('SEALED','ELIGIBLE','RESERVED','WAITING_REFS') THEN 0 "
-                    "  WHEN a.sealed_at IS NOT NULL AND a.state IN ('SEALED','ELIGIBLE','RESERVED','WAITING_REFS') THEN 1 "
-                    "  WHEN a.state = 'KEEP' THEN 2 "
-                    "  ELSE 3 "
-                    "END ASC, a.updated_at ASC",
+                    "CASE WHEN a.checkpoint_verified = 1 THEN 0 ELSE 1 END ASC, "
+                    "a.updated_at ASC",
                     scope_params,
                 ).fetchall()
 
@@ -1919,8 +1952,11 @@ class JualmBroker:
                     probe_specs_by_dev[state_dev] = (self.state_dir, None, None)
             mutated_devs: set[int] = set()
 
-            for art in candidates:
+            for idx, art in enumerate(candidates):
                 if time.monotonic() >= deadline or (removed_count + quarantined_count) >= obj_limit or removed_logical >= byte_limit:
+                    remaining = len(candidates) - idx
+                    if remaining > 0:
+                        bump_reason("batch_or_time_budget_deferred", remaining)
                     break
                 aid = art["artifact_id"]
                 root = roots_map.get(art["root_id"])
@@ -1930,14 +1966,28 @@ class JualmBroker:
                 if root is None or root["ac_owned"] or not root["canary_verified"] or root["paused"]:
                     bump_reason("root_paused_or_unverified")
                     continue
-                if art["state"] == "REVIEW":
-                    bump_reason(art["keep_reason"] or "review_required")
+                if art["state"] not in ("SEALED", "ELIGIBLE", "WAITING_REFS"):
+                    if art["state"] == "REVIEW":
+                        bump_reason(art["keep_reason"] or "review_required")
+                    elif art["state"] == "KEEP":
+                        bump_reason(art["keep_reason"] or "retained_keep")
+                    elif art["state"] == "RESERVED":
+                        bump_reason("pending_op_reconcile_required")
+                    else:
+                        bump_reason("unsealed")
                     continue
                 if art["pinned"]:
                     bump_reason("pinned")
                     continue
                 if art["role"] not in DISPOSABLE_ROLES:
                     bump_reason(f"role_{art['role']}")
+                    continue
+                open_op = conn.execute(
+                    "SELECT 1 FROM ops WHERE artifact_id=? AND state IN ('intent','unknown') LIMIT 1",
+                    (aid,),
+                ).fetchone()
+                if open_op:
+                    bump_reason("pending_op_reconcile_required")
                     continue
                 sess_row = sessions_map.get(art["session_id"])
                 if sess_row is None or art["generation"] != sess_row["generation"]:
@@ -2002,6 +2052,7 @@ class JualmBroker:
                     continue
 
                 if removed_logical + art["logical_bytes"] > byte_limit and (removed_count + quarantined_count) > 0:
+                    bump_reason("batch_byte_budget_deferred")
                     continue
 
                 # Step 2: Descriptor-relative O_NOFOLLOW verification under CAS generation fence
@@ -2088,6 +2139,8 @@ class JualmBroker:
                                 cas = conn.execute(
                                     "UPDATE artifacts SET state='RESERVED', version=version+1, updated_at=? "
                                     "WHERE artifact_id=? AND version=? AND generation=? "
+                                    "AND state IN ('SEALED','ELIGIBLE','WAITING_REFS') "
+                                    "AND NOT EXISTS (SELECT 1 FROM ops o WHERE o.artifact_id=artifacts.artifact_id AND o.state IN ('intent','unknown')) "
                                     "AND EXISTS (SELECT 1 FROM sessions s WHERE s.session_id=artifacts.session_id AND s.generation=?)",
                                     (now_iso, aid, art["version"], sess_row["generation"], sess_row["generation"]),
                                 )

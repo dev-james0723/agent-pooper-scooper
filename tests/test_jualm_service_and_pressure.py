@@ -622,6 +622,138 @@ class JualmServiceAndPressureTests(unittest.TestCase):
             ).fetchone()
             self.assertIsNotNone(rebuilt)
 
+    def test_sweep_never_deletes_keep_reregistered_rewritten_or_interrupted_reserved(self):
+        alloc = self.broker.allocate_task_scratch(
+            task_id="t-guard", session_id="s-guard", producer_id="prod-guard", provider="codex"
+        )
+        sdir = Path(alloc["scratch_dir"])
+
+        # 1. Restored-from-quarantine KEEP artifact must survive subsequent sweeps
+        qf = sdir / "restored-keep.tmp"
+        qf.write_bytes(b"restored-payload")
+        aid_q = self.broker.publish_event(
+            event_type="register",
+            event_id="g-reg-q",
+            producer_id="prod-guard",
+            task_id="t-guard",
+            session_id="s-guard",
+            provider="codex",
+            path=str(qf),
+            role="scratch",
+            regeneration_ref="regen:guard-q",
+        )["artifact_id"]
+        self.broker.publish_event(
+            event_type="seal", event_id="g-seal-q", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex", artifact_id=aid_q
+        )
+        self.broker.publish_event(
+            event_type="checkpoint_verified", event_id="g-chk-q", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex", artifact_id=aid_q
+        )
+        self.broker.sweep(trigger="g_quar", mode="quarantine", session_id="s-guard")
+        self.broker.restore_quarantined(aid_q)
+        sw_restored = self.broker.sweep(trigger="g_after_restore", session_id="s-guard")
+        self.assertEqual(sw_restored["removed_count"], 0)
+        self.assertTrue(qf.exists())
+        self.assertEqual(sw_restored["retained"]["by_reason"].get("restored_from_quarantine"), 1)
+
+        # 2. Re-registering or write_open on a previously sealed+checkpointed file resets sealed_at & checkpoint_verified
+        rr = sdir / "reregister.tmp"
+        rr.write_bytes(b"v1-bytes")
+        aid_rr = self.broker.publish_event(
+            event_type="register", event_id="g-reg-rr1", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex",
+            path=str(rr), role="scratch", regeneration_ref="regen:rr"
+        )["artifact_id"]
+        self.broker.publish_event(
+            event_type="seal", event_id="g-seal-rr1", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex", artifact_id=aid_rr
+        )
+        self.broker.publish_event(
+            event_type="checkpoint_verified", event_id="g-chk-rr1", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex", artifact_id=aid_rr
+        )
+        rr.write_bytes(b"v2-unsealed-rewrite")
+        self.broker.publish_event(
+            event_type="register", event_id="g-reg-rr2", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex",
+            path=str(rr), role="scratch", regeneration_ref="regen:rr2"
+        )
+        art_rr = self.broker.get_artifact(aid_rr)
+        self.assertEqual(art_rr["state"], "REGISTERED")
+        self.assertIsNone(art_rr["sealed_at"])
+        self.assertEqual(art_rr["checkpoint_verified"], 0)
+
+        wfile = sdir / "reopened.tmp"
+        wfile.write_bytes(b"w1")
+        aid_w = self.broker.publish_event(
+            event_type="register", event_id="g-reg-w1", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex",
+            path=str(wfile), role="scratch", regeneration_ref="regen:w"
+        )["artifact_id"]
+        self.broker.publish_event(
+            event_type="seal", event_id="g-seal-w1", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex", artifact_id=aid_w
+        )
+        self.broker.publish_event(
+            event_type="checkpoint_verified", event_id="g-chk-w1", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex", artifact_id=aid_w
+        )
+        wlease = self.broker.publish_event(
+            event_type="write_open", event_id="g-wopen-w2", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex", artifact_id=aid_w
+        )["lease_id"]
+        wfile.write_bytes(b"w2-edited")
+        self.broker.publish_event(
+            event_type="release", event_id="g-wrel-w2", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex", lease_id=wlease
+        )
+        self.broker.publish_event(
+            event_type="seal", event_id="g-seal-w2", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex", artifact_id=aid_w
+        )
+        sw_rw = self.broker.sweep(trigger="g_after_rewrite", session_id="s-guard")
+        self.assertEqual(sw_rw["removed_count"], 0)
+        self.assertTrue(rr.exists())
+        self.assertTrue(wfile.exists())
+        self.assertEqual(sw_rw["retained"]["by_reason"].get("checkpoint_unverified"), 1)
+        self.assertEqual(sw_rw["retained"]["by_reason"].get("unsealed"), 1)
+
+        # 3. Interrupted RESERVED / open ops intent must NOT be blindly retried by sweep before reconcile_incomplete_ops()
+        cf = sdir / "interrupted-reserved.tmp"
+        cf.write_bytes(b"interrupted-bytes")
+        aid_c = self.broker.publish_event(
+            event_type="register", event_id="g-reg-c", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex",
+            path=str(cf), role="scratch", regeneration_ref="regen:c"
+        )["artifact_id"]
+        self.broker.publish_event(
+            event_type="seal", event_id="g-seal-c", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex", artifact_id=aid_c
+        )
+        self.broker.publish_event(
+            event_type="checkpoint_verified", event_id="g-chk-c", producer_id="prod-guard",
+            task_id="t-guard", session_id="s-guard", provider="codex", artifact_id=aid_c
+        )
+        with self.broker._tx() as conn:
+            conn.execute("UPDATE artifacts SET state='RESERVED', version=version+1 WHERE artifact_id=?", (aid_c,))
+            conn.execute(
+                "INSERT INTO ops VALUES('op_interrupt_1',?,'unlink',2,1,'{}','','intent','2026-01-01T00:00:00Z',NULL)",
+                (aid_c,),
+            )
+        sw_res = self.broker.sweep(trigger="g_reserved_hold", session_id="s-guard")
+        self.assertEqual(sw_res["removed_count"], 0)
+        self.assertTrue(cf.exists())
+        self.assertEqual(sw_res["retained"]["by_reason"].get("pending_op_reconcile_required"), 1)
+        rec = self.broker.reconcile_incomplete_ops()
+        self.assertGreaterEqual(rec["reconciled_ops"], 1)
+        self.assertEqual(self.broker.get_artifact(aid_c)["state"], "KEEP")
+        self.assertEqual(self.broker.get_artifact(aid_c)["keep_reason"], "reconciled_present_retained")
+        sw_post_rec = self.broker.sweep(trigger="g_post_reconcile", session_id="s-guard")
+        self.assertEqual(sw_post_rec["removed_count"], 0)
+        self.assertTrue(cf.exists())
+        self.assertEqual(sw_post_rec["retained"]["by_reason"].get("reconciled_present_retained"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
