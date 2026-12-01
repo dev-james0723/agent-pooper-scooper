@@ -1,4 +1,4 @@
-"""James Universal Artifact Lifecycle Management (JUALM) v1.0 broker and collector.
+"""Universal Artifact Lifecycle Management (JUALM) broker and collector.
 
 Implements all three JUALM layers for enrolled non-AC roots:
 1. Source prevention: per-task bounded scratch allocation (external SSD preferred)
@@ -63,7 +63,9 @@ EVENT_TYPES = (
     "pin",
     "unpin",
     "checkpoint_verified",
+    "subagent_start",
     "subagent_stop",
+    "interrupt",
     "session_stop",
     "session_end",
     "crash",
@@ -662,9 +664,16 @@ class JualmBroker:
         norm = os.path.normpath(os.path.abspath(state_dir))
         parent = Path(norm).parent
         parent.mkdir(parents=True, exist_ok=True)
-        if not os.path.exists(norm):
+        if not os.path.lexists(norm):
             os.mkdir(norm, 0o700)
-        os.chmod(norm, 0o700)
+        st_dir = os.lstat(norm)
+        if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode) or st_dir.st_uid != os.getuid():
+            raise JualmError("invalid_state_directory", norm)
+        dir_fd = os.open(norm, _DIR_FLAGS)
+        try:
+            os.fchmod(dir_fd, 0o700)
+        finally:
+            os.close(dir_fd)
         lock_path = os.path.join(norm, "broker.lock")
         if not os.path.exists(lock_path):
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -674,6 +683,8 @@ class JualmBroker:
         broker = cls(norm)
         with broker._tx() as conn:
             conn.executescript(SCHEMA_SQL)
+            from . import jualm_discovery
+            jualm_discovery.ensure_v2_schema(conn)
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
             if "scan_truncated" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN scan_truncated INTEGER NOT NULL DEFAULT 0")
@@ -732,6 +743,14 @@ class JualmBroker:
         if "idx_receipts_created_at" not in idx_names or "idx_ops_artifact_state" not in idx_names:
             for stmt in INDEX_SQL_STATEMENTS:
                 conn.execute(stmt)
+        if (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_roots'"
+            ).fetchone()
+            is None
+        ):
+            from . import jualm_discovery
+            jualm_discovery.ensure_v2_schema(conn)
         self._indexes_ensured = True
 
     def close(self) -> None:
@@ -1153,6 +1172,7 @@ class JualmBroker:
         run_id: str | None = None,
         budget_bytes: int | None = None,
         prefer_external: bool = True,
+        allow_inferred_task_id: bool = False,
     ) -> dict:
         _check_id(task_id, "task_id")
         _check_id(session_id, "session_id")
@@ -1166,6 +1186,11 @@ class JualmBroker:
         pressure = self.evaluate_pressure()
         with self._tx() as conn:
             existing = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+            if existing is not None:
+                if (existing["provider"], existing["producer_id"]) != (provider, producer_id):
+                    raise JualmError("session_identity_conflict")
+                if not allow_inferred_task_id and existing["task_id"] != task_id:
+                    raise JualmError("session_identity_conflict")
             if existing is not None and os.path.isdir(existing["scratch_dir"]):
                 return {
                     "session_id": session_id,
@@ -1248,6 +1273,7 @@ class JualmBroker:
             downloads_dir = os.path.join(base, "downloads")
             captures_dir = os.path.join(base, "captures")
             logs_dir = os.path.join(sess["scratch_dir"], "logs")
+            disposable_dir = os.path.join(sess["scratch_dir"], "disposable")
             sfd, _ = _open_root_nofollow(sess["scratch_dir"])
             try:
                 bfd = _ensure_subdir_nofollow(sfd, "browser")
@@ -1259,6 +1285,8 @@ class JualmBroker:
                     os.close(bfd)
                 lfd = _ensure_subdir_nofollow(sfd, "logs")
                 os.close(lfd)
+                dfd = _ensure_subdir_nofollow(sfd, "disposable")
+                os.close(dfd)
             finally:
                 os.close(sfd)
             return {
@@ -1267,6 +1295,7 @@ class JualmBroker:
                 "downloads_dir": downloads_dir,
                 "captures_dir": captures_dir,
                 "logs_dir": logs_dir,
+                "disposable_dir": disposable_dir,
                 "playwright_launch_options": {
                     "downloadsPath": downloads_dir,
                     "tracesDir": captures_dir,
@@ -1367,6 +1396,9 @@ class JualmBroker:
                 return cached
 
             sess = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+            if event_type in ("subagent_start", "subagent_stop", "interrupt", "session_stop", "session_end", "resume"):
+                if sess is None or (sess["provider"], sess["task_id"]) != (provider, task_id):
+                    raise JualmError("lifecycle_session_identity_mismatch")
             gen = sess["generation"] if sess is not None else 1
             eff_run_id = run_id or (sess["run_id"] if sess is not None else session_id)
             now_iso = _utc_now()
@@ -1428,9 +1460,15 @@ class JualmBroker:
                 if existing_art is not None and existing_art["state"] != "VERIFIED_REMOVED":
                     aid = existing_art["artifact_id"]
                     prev_maker = existing_art["producer_id"]
-                    if prev_maker != producer_id and not prev_maker.startswith("auto:"):
+                    auto_claimed_subdir = (
+                        existing_art["session_id"] == session_id
+                        and str(existing_art["regeneration_ref"] or "").startswith("scratch-subdir:")
+                    )
+                    if prev_maker != producer_id and not prev_maker.startswith("auto:") and not auto_claimed_subdir:
                         raise JualmError("register_maker_conflict")
-                    next_maker = producer_id if not producer_id.startswith("auto:") else prev_maker
+                    if existing_art["role"] in ("canonical", "evidence") and eff_role in DISPOSABLE_ROLES and not owner_authorized:
+                        raise JualmError("protected_role_downgrade_refused")
+                    next_maker = producer_id if (not producer_id.startswith("auto:") or prev_maker.startswith("auto:")) else prev_maker
                     upd_state = "KEEP" if existing_art["pinned"] else initial_state
                     upd_reason = "pinned" if existing_art["pinned"] else keep_reason
                     conn.execute(
@@ -1694,12 +1732,28 @@ class JualmBroker:
                     )
                 result = {"status": "checkpoint_verified", "checkpoint_id": cid}
 
-            elif event_type == "subagent_stop":
+            elif event_type in ("subagent_start", "subagent_stop"):
+                # Native lifecycle signals are observations, not lease-release proof.
+                result = {
+                    "status": "subagent_started" if event_type == "subagent_start" else "subagent_stopped",
+                    "producer_id": producer_id,
+                    "claims_released": 0,
+                }
+
+            elif event_type == "interrupt":
                 conn.execute(
-                    "UPDATE leases SET state='released' WHERE holder_id=? AND session_id=? AND state='active'",
-                    (producer_id, session_id),
+                    "UPDATE sessions SET status='interrupted', updated_at=? WHERE session_id=?",
+                    (now_iso, session_id),
                 )
-                result = {"status": "subagent_stopped", "producer_id": producer_id}
+                # Background children may survive an interruption. Preserve every
+                # claim and require explicit revalidation rather than cleaning up.
+                conn.execute(
+                    "UPDATE artifacts SET state='REVIEW', keep_reason='interruption_review_required', "
+                    "version=version+1, updated_at=? WHERE session_id=? "
+                    "AND state NOT IN ('VERIFIED_REMOVED','QUARANTINED','KEEP')",
+                    (now_iso, session_id),
+                )
+                result = {"status": "interrupted_review_required", "session_id": session_id}
 
             elif event_type == "session_stop":
                 # Stop is a checkpoint, NOT necessarily session end.
@@ -1714,11 +1768,9 @@ class JualmBroker:
                     "UPDATE sessions SET status='ended', updated_at=? WHERE session_id=?",
                     (now_iso, session_id),
                 )
-                conn.execute(
-                    "UPDATE leases SET state='released' WHERE session_id=? AND state='active'",
-                    (session_id,),
-                )
-                result = {"status": "session_ended", "session_id": session_id}
+                # Provider termination does not prove writer/reader closure.
+                # Only the existing explicit release protocol may release claims.
+                result = {"status": "session_ended", "session_id": session_id, "claims_released": 0}
 
             elif event_type == "crash":
                 conn.execute(
@@ -2631,10 +2683,36 @@ class JualmBroker:
                 conn.execute("UPDATE ops SET state='reconciled', finished_at=? WHERE op_id=?", (now_iso, op["op_id"]))
                 reconciled += 1
 
+            # JUALM 2.0 (AT22): reconcile interrupted enrollment_records stuck in COLLECTING
+            reconciled_enrollments = 0
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='enrollment_records'").fetchone():
+                stuck = conn.execute("SELECT * FROM enrollment_records WHERE state='COLLECTING'").fetchall()
+                for er in stuck:
+                    tpath = er["target_path"]
+                    exists_now = os.path.lexists(tpath)
+                    if exists_now:
+                        conn.execute(
+                            "UPDATE enrollment_records SET state='FAILED_KEEP', keep_reason='reconciled_present_after_crash_no_replay', "
+                            "version=version+1, updated_at=? WHERE enrollment_id=?",
+                            (now_iso, er["enrollment_id"]),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE enrollment_records SET state='REVIEW_QUEUE', keep_reason='reconciled_absent_causality_unverified', "
+                            "version=version+1, updated_at=? WHERE enrollment_id=?",
+                            (now_iso, er["enrollment_id"]),
+                        )
+                    reconciled_enrollments += 1
+
             pol = self._get_policy(conn, "pressure_policy")
             pol["last_orphan_epoch"] = now_ts
             self._set_policy(conn, "pressure_policy", pol)
-        return {"status": "RECONCILED", "reconciled_ops": reconciled, "expired_leases": len(overdue)}
+        return {
+            "status": "RECONCILED",
+            "reconciled_ops": reconciled,
+            "reconciled_enrollments": reconciled_enrollments,
+            "expired_leases": len(overdue),
+        }
 
     def scan_session_scratch(self, session_id: str) -> dict:
         """Bounded scan of a session's dedicated scratch_dir to register unobserved files safely."""
@@ -2658,11 +2736,29 @@ class JualmBroker:
                     (root["root_id"],),
                 ).fetchall()
             }
+            unobs_cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM artifacts WHERE session_id=? AND keep_reason='unobserved_unregistered'",
+                (session_id,),
+            ).fetchone()["c"]
+            if unobs_cnt >= 2000 and sess["updated_at"]:
+                try:
+                    last_dt = datetime.strptime(sess["updated_at"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+                    if (datetime.now(timezone.utc) - last_dt).total_seconds() < 60.0:
+                        return {"registered_new": 0, "truncated": bool(sess["scan_truncated"]), "throttled": True}
+                except ValueError:
+                    pass
 
         discovered = 0
         truncated = False
         rprefix = root["path"] + os.sep
-        browser_profile_prefix = os.path.normpath(os.path.join(scratch_dir, "browser", "profile"))
+        sdir_norm = os.path.normpath(scratch_dir)
+        designated_prefixes = (
+            os.path.join(sdir_norm, "disposable") + os.sep,
+            os.path.join(sdir_norm, "logs") + os.sep,
+            os.path.join(sdir_norm, "browser", "captures") + os.sep,
+            os.path.join(sdir_norm, "browser", "downloads") + os.sep,
+        )
+        browser_profile_prefix = os.path.normpath(os.path.join(sdir_norm, "browser", "profile"))
         auto_maker = f"auto:{provider}"
         for dirpath, dirnames, filenames in os.walk(scratch_dir, followlinks=False):
             norm_dir = os.path.normpath(dirpath)
@@ -2690,21 +2786,42 @@ class JualmBroker:
                 if discovered >= 128:
                     truncated = True
                     break
+                in_designated = any(fpath.startswith(pref) for pref in designated_prefixes)
+                eff_maker = producer_id if in_designated else auto_maker
+                eff_role = "scratch" if in_designated else "unknown"
+                eff_regen = f"scratch-subdir:{provider}" if in_designated else ""
                 ev_id = "auto_" + _sha256_bytes(f"{session_id}:{fpath}:{lst.st_ino}:{lst.st_mtime_ns}".encode())[:24]
                 try:
                     res = self.publish_event(
                         event_type="register",
                         event_id=ev_id,
-                        producer_id=auto_maker,
+                        producer_id=eff_maker,
                         task_id=task_id,
                         session_id=session_id,
                         provider=provider,
                         path=fpath,
-                        role="unknown",
+                        role=eff_role,
+                        regeneration_ref=eff_regen,
                     )
                     if not res.get("deduplicated"):
                         discovered += 1
-                except JualmError:
+                except JualmError as exc:
+                    if in_designated and exc.code == "session_scratch_budget_exceeded":
+                        try:
+                            res = self.publish_event(
+                                event_type="register",
+                                event_id=ev_id + "_over",
+                                producer_id=auto_maker,
+                                task_id=task_id,
+                                session_id=session_id,
+                                provider=provider,
+                                path=fpath,
+                                role="unknown",
+                            )
+                            if not res.get("deduplicated"):
+                                discovered += 1
+                        except JualmError:
+                            continue
                     continue
             if truncated:
                 break
@@ -2762,10 +2879,18 @@ class JualmBroker:
                         processed += 1
                         continue
                     tid = item.get("task_id") or f"task-{sid}"
+                    tid_inferred = bool(item.get("task_id_inferred", False))
                     pid = item.get("producer_id") or f"{prov}-agent"
                     ev_id = item.get("event_id") or ("q_" + fname[:-5].replace("-", "_"))
 
                     if kind == "resume":
+                        with self._tx() as conn:
+                            res_identity = conn.execute(
+                                "SELECT provider,task_id FROM sessions WHERE session_id=?",
+                                (sid,),
+                            ).fetchone()
+                        if res_identity is not None and res_identity["provider"] == prov and tid_inferred:
+                            tid = res_identity["task_id"]
                         self.publish_event(
                             event_type="resume",
                             event_id=ev_id,
@@ -2774,7 +2899,35 @@ class JualmBroker:
                             session_id=sid,
                             provider=prov,
                         )
+                    elif kind in ("subagent_start", "interrupt"):
+                        with self._tx() as conn:
+                            sub_identity = conn.execute(
+                                "SELECT provider,task_id FROM sessions WHERE session_id=?",
+                                (sid,),
+                            ).fetchone()
+                        if sub_identity is not None and sub_identity["provider"] == prov and tid_inferred:
+                            tid = sub_identity["task_id"]
+                        self.publish_event(
+                            event_type=kind,
+                            event_id=ev_id,
+                            producer_id=pid,
+                            task_id=tid,
+                            session_id=sid,
+                            provider=prov,
+                        )
                     elif kind in ("post_tool", "checkpoint", "stop", "subagent_stop", "session_end"):
+                        with self._tx() as conn:
+                            session_identity = conn.execute(
+                                "SELECT provider,task_id FROM sessions WHERE session_id=?",
+                                (sid,),
+                            ).fetchone()
+                        if session_identity is not None:
+                            if session_identity["provider"] != prov:
+                                raise JualmError("lifecycle_session_identity_mismatch")
+                            if tid_inferred:
+                                tid = session_identity["task_id"]
+                            elif session_identity["task_id"] != tid:
+                                raise JualmError("lifecycle_session_identity_mismatch")
                         if kind in ("post_tool", "checkpoint", "stop"):
                             with self._tx() as conn:
                                 has_sess = conn.execute("SELECT 1 FROM sessions WHERE session_id=?", (sid,)).fetchone()
@@ -2790,6 +2943,44 @@ class JualmBroker:
                                 except JualmError as alloc_exc:
                                     if alloc_exc.code in ("broker_flock_timeout", "broker_mutex_timeout"):
                                         raise
+                        # JUALM 2.0 L1 provenance fix: enroll hook-observed files written into designated
+                        # disposable scratch subdirectories with honest maker provenance instead of auto:unknown
+                        written_paths = item.get("written_paths") or []
+                        if isinstance(written_paths, list) and written_paths:
+                            with self._tx() as conn:
+                                srow = conn.execute("SELECT scratch_dir FROM sessions WHERE session_id=?", (sid,)).fetchone()
+                            if srow is not None and srow["scratch_dir"]:
+                                sdir_norm = os.path.normpath(srow["scratch_dir"])
+                                designated = (
+                                    os.path.join(sdir_norm, "disposable") + os.sep,
+                                    os.path.join(sdir_norm, "logs") + os.sep,
+                                    os.path.join(sdir_norm, "browser", "captures") + os.sep,
+                                    os.path.join(sdir_norm, "browser", "downloads") + os.sep,
+                                )
+                                for wp in written_paths[:16]:
+                                    if not isinstance(wp, str):
+                                        continue
+                                    wp_norm = os.path.normpath(wp)
+                                    if not any(wp_norm.startswith(pref) for pref in designated):
+                                        continue
+                                    try:
+                                        wst = os.lstat(wp_norm)
+                                        if not stat.S_ISREG(wst.st_mode) or wst.st_nlink != 1:
+                                            continue
+                                        reg_ev = "hkwr_" + _sha256_bytes(f"{sid}:{wp_norm}:{wst.st_ino}:{wst.st_mtime_ns}".encode())[:20]
+                                        self.publish_event(
+                                            event_type="register",
+                                            event_id=reg_ev,
+                                            producer_id=pid,
+                                            task_id=tid,
+                                            session_id=sid,
+                                            provider=prov,
+                                            path=wp_norm,
+                                            role="scratch",
+                                            regeneration_ref=f"hook:{prov}:disposable-scratch",
+                                        )
+                                    except (OSError, JualmError):
+                                        continue
                         scan_res = self.scan_session_scratch(sid)
                         if kind == "checkpoint":
                             self.publish_event(
@@ -2926,8 +3117,57 @@ class JualmBroker:
             self._set_policy(conn, "pressure_policy", pol)
         return {"trimmed_receipts": trimmed, "trimmed_ops": trimmed_ops}
 
+    def _external_writer_lock_paths(self) -> tuple[str, ...]:
+        home = os.path.expanduser("~")
+        return (
+            os.path.join(home, ".local", "state", "m3max-continuous-migration", "writer.lock"),
+            os.path.join(home, ".local", "state", "m3max-storage-milestone", "single-writer.lock"),
+        )
+
+    def _external_writer_lock_held(self) -> str | None:
+        """Non-blocking probe for external host migration writer locks owned by current UID."""
+        uid = os.getuid()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        for lock_path in self._external_writer_lock_paths():
+            if not lock_path or not os.path.isabs(lock_path):
+                continue
+            try:
+                fd = os.open(lock_path, flags)
+            except OSError:
+                continue
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1:
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    return os.path.basename(os.path.dirname(lock_path))
+            except OSError:
+                continue
+            finally:
+                os.close(fd)
+        return None
+
     def run_background_maintenance(self, *, now: float | None = None) -> dict:
         """Execute immediate event-queue drain plus bounded 5m sweep, 30m orphan reconcile, and 24h audit."""
+        ext_lock = self._external_writer_lock_held()
+        if ext_lock is not None:
+            return {
+                "status": "deferred_external_writer_lock",
+                "lock_owner": ext_lock,
+                "processed_events": 0,
+                "queue_sweeps": 0,
+                "sweep_ran": False,
+                "sweep_removed_count": 0,
+                "sweep_removed_bytes": 0,
+                "orphan_reconcile_ran": False,
+                "reconciled_ops": 0,
+                "daily_audit_ran": False,
+                "discovery_step": {"status": "deferred_external_writer_lock"},
+                "pressure_mode": self.evaluate_pressure()["mode"],
+            }
         ts = time.time() if now is None else float(now)
         qres = self.drain_event_queue()
         with self._tx() as conn:
@@ -2962,8 +3202,22 @@ class JualmBroker:
 
         audit_ran = False
         if ts - last_audit >= 86400.0:
-            self.compact_audit(now=ts)
+            try:
+                from . import jualm_controller
+                jualm_controller.StorageTargetController(self).compact_self()
+            except Exception:
+                self.compact_audit(now=ts)
             audit_ran = True
+
+        # JUALM 2.0 bounded incremental discovery step (<= 1.0s budget per background tick)
+        discovery_step = None
+        try:
+            from . import jualm_discovery
+            deng = jualm_discovery.DiscoveryEngine(self)
+            if deng.list_roots():
+                discovery_step = deng.step_discovery(max_entries=1500, max_seconds=1.0, max_dirs=150, prioritize_internal=True)
+        except Exception:
+            discovery_step = {"status": "skipped_error"}
 
         pres = self.evaluate_pressure()
         return {
@@ -2975,8 +3229,17 @@ class JualmBroker:
             "orphan_reconcile_ran": orphan_ran,
             "reconciled_ops": reconciled_ops,
             "daily_audit_ran": audit_ran,
+            "discovery_step": discovery_step,
             "pressure_mode": pres["mode"],
         }
+
+    def bridge_snapshot(self, *, redact_paths: bool = False) -> dict:
+        from . import jualm_controller
+        return jualm_controller.StorageTargetController(self).export_fileroom_bridge(redact_paths=redact_paths)
+
+    def accounting_report(self) -> dict:
+        from . import jualm_controller
+        return jualm_controller.StorageTargetController(self).compute_accounting()
 
     def status(self) -> dict:
         with self._tx() as conn:
@@ -3026,6 +3289,8 @@ class JualmServer:
             "sweep",
             "drain_outbox",
             "status",
+            "bridge_snapshot",
+            "accounting_report",
         }
     )
 
@@ -3041,14 +3306,17 @@ class JualmServer:
         os.close(pfd)
         if os.path.lexists(self.socket_path):
             st = os.lstat(self.socket_path)
-            if not stat.S_ISSOCK(st.st_mode):
+            if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
                 raise JualmError("socket_path_occupied_by_non_socket")
             os.unlink(self.socket_path)
 
         outer = self
+        conn_slots = threading.Semaphore(16)
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(self_h):
+                if not conn_slots.acquire(timeout=2.0):
+                    return
                 try:
                     self_h.connection.settimeout(5.0)
                     peer = _peer_uid(self_h.connection)
@@ -3081,6 +3349,8 @@ class JualmServer:
                     self_h.wfile.flush()
                 except OSError:
                     pass
+                finally:
+                    conn_slots.release()
 
         prev_umask = os.umask(0o177)
         try:

@@ -1,11 +1,20 @@
-"""CLI subcommands for JUALM v1.0 universal artifact lifecycle management."""
+"""CLI subcommands for JUALM 2.0 universal artifact lifecycle & storage intelligence."""
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import sys
 import uuid
 
-from . import cleanup_classifier, jualm
+from . import (
+    cleanup_classifier,
+    jualm,
+    jualm_adapters,
+    jualm_controller,
+    jualm_discovery,
+    jualm_intelligence,
+)
 
 
 def _emit(data: object) -> int:
@@ -27,6 +36,41 @@ def _run(args) -> int:
             return _emit(res)
         if act == "vendor-verify":
             return _emit(cleanup_classifier.verify_vendor_integrity())
+        if act == "providers":
+            from .provider_registry import discover_providers
+            return _emit(discover_providers())
+        if act == "scan-worktrees":
+            return _emit(
+                jualm_adapters.GitWorktreeAdapter.discover_worktrees(
+                    args.root,
+                    stale_hours=args.stale_hours,
+                    max_worktrees=args.max_worktrees,
+                )
+            )
+        if act == "scan-repos":
+            return _emit(
+                jualm_adapters.RedundantRepoAdapter.discover_redundant_repos(
+                    args.root,
+                    stale_hours=args.stale_hours,
+                )
+            )
+        if act == "scan-colima":
+            return _emit(jualm_adapters.ColimaDockerAdapter.inspect())
+        if act == "scan-caches":
+            return _emit(
+                jualm_adapters.BuildCacheAdapter.discover_caches(
+                    args.root,
+                    stale_hours=args.stale_hours,
+                    include_shared_global=not args.no_shared,
+                )
+            )
+        if act == "scan-archives":
+            return _emit(
+                jualm_adapters.ArchiveInstallerAdapter.discover_archives(
+                    args.root,
+                    stale_hours=args.stale_hours,
+                )
+            )
 
         state_dir = getattr(args, "state_dir", None) or getattr(args, "parent_state_dir", None)
         if not state_dir:
@@ -128,6 +172,136 @@ def _run(args) -> int:
             return _emit({"items": broker.drain_outbox(session_id=args.session_id, mark_delivered=not args.peek)})
         if act == "export-pod-b":
             return _emit(jualm.export_pod_b_record(broker.get_artifact(args.artifact_id)))
+
+        # ---------------- JUALM 2.0 Subcommands ----------------
+        if act == "discover":
+            deng = jualm_discovery.DiscoveryEngine(broker)
+            registered = []
+            if args.register_defaults:
+                registered.extend(deng.ensure_default_roots())
+            for rpath in args.root:
+                rlabel = args.label or os.path.basename(os.path.normpath(rpath)) or "root"
+                registered.append(deng.register_root(rpath, label=rlabel, category=args.category))
+            brain_res = deng.ingest_mac_brain_index(args.mac_brain_db) if args.mac_brain_db else None
+            if args.coverage:
+                cov = deng.coverage_summary()
+                if brain_res is not None:
+                    cov["mac_brain_ingest"] = brain_res
+                return _emit(cov)
+            steps = []
+            for _ in range(max(1, int(args.steps))):
+                step = deng.step_discovery(
+                    root_id=args.root_id,
+                    max_entries=args.max_entries,
+                    max_seconds=args.max_seconds,
+                    max_dirs=args.max_dirs,
+                    restart_if_completed=args.restart,
+                )
+                steps.append(step)
+                if step.get("status") in ("completed", "no_enabled_roots", "error"):
+                    break
+            return _emit({"registered_roots": len(registered), "mac_brain_ingest": brain_res, "steps": steps, "coverage": deng.coverage_summary()})
+
+        if act == "analyze":
+            intel = jualm_intelligence.RedundancyAndIntelligenceEngine(broker)
+            out: dict = {"schema": "jualm.intelligence-analysis.v2"}
+            run_all = not (args.duplicates or args.supersession or args.small_files)
+            if run_all or args.duplicates:
+                out["duplicates"] = intel.find_exact_duplicates(min_size_bytes=args.min_size, root_id=args.root_id)
+            if run_all or args.supersession:
+                out["supersession"] = intel.find_superseded_documents(root_id=args.root_id)
+            if run_all or args.small_files:
+                out["small_file_clusters"] = intel.find_small_file_clusters(min_files=args.min_small_files, root_id=args.root_id)
+            return _emit(out)
+
+        if act == "scan-agents":
+            return _emit(jualm_adapters.AgentArtifactAdapter.discover_agent_artifacts(broker=broker, stale_hours=args.stale_hours))
+
+        if act == "enroll":
+            eb = jualm_intelligence.LegacyEnrollmentBroker(broker)
+            rec = eb.enroll_file(
+                source_kind=args.source_kind,
+                target_path=args.path,
+                category=args.category,
+                decision_class=args.decision_class,
+                retained_copy_path=args.retained_copy or "",
+                regeneration_ref=args.regeneration_ref or "",
+            )
+            if args.collect:
+                col = eb.collect_enrolled_file(rec["enrollment_id"], recovery_dir=args.recovery_dir, dry_run=args.dry_run)
+                return _emit({"enrollment": rec, "collection": col})
+            return _emit(rec)
+
+        if act == "restore-recovery":
+            eb = jualm_intelligence.LegacyEnrollmentBroker(broker)
+            return _emit(eb.restore_recovered_file(args.recovery_id))
+
+        if act == "policy":
+            ctrl = jualm_controller.StorageTargetController(broker)
+            pact = args.policy_action
+            if pact == "show":
+                return _emit(ctrl.list_policies())
+            if pact == "set-category":
+                return _emit(
+                    ctrl.set_category_policy(
+                        args.category,
+                        mode=args.mode,
+                        allowed_roots=args.allowed_root if args.allowed_root is not None else None,
+                        min_stale_hours=args.min_stale_hours,
+                        require_recovery_copy=args.require_recovery_copy,
+                        max_batch_bytes=args.max_batch_bytes,
+                    )
+                )
+            if pact == "set-volume-target":
+                return _emit(
+                    ctrl.set_volume_target(
+                        args.volume_key,
+                        args.mount_path,
+                        is_internal=not args.external,
+                        target_free_bytes=args.target_free_bytes,
+                        target_free_percent=args.target_free_percent,
+                        hysteresis_bytes=args.hysteresis_bytes,
+                    )
+                )
+            if pact == "set-volume-pause":
+                return _emit(ctrl.set_volume_pause(args.volume_key, bool(args.paused)))
+            if pact == "add-exclusion":
+                return _emit(ctrl.add_protected_exclusion(args.path, reason=args.reason))
+            if pact == "remove-exclusion":
+                return _emit(ctrl.remove_protected_exclusion(args.path))
+            return 2
+
+        if act == "reclaim":
+            ctrl = jualm_controller.StorageTargetController(broker)
+            return _emit(
+                ctrl.run_cycle(
+                    trigger=args.trigger,
+                    execute=bool(args.execute),
+                    search_roots=args.root or None,
+                    max_actions=args.max_actions,
+                    max_bytes=args.max_bytes,
+                    max_seconds=args.max_seconds,
+                    recovery_dir=args.recovery_dir,
+                    include_worktrees=not args.no_worktrees,
+                    include_caches=not args.no_caches,
+                    include_archives=not args.no_archives,
+                    include_docker_cache=not args.no_docker_cache,
+                    include_enrolled=not args.no_enrolled,
+                )
+            )
+
+        if act == "accounting":
+            ctrl = jualm_controller.StorageTargetController(broker)
+            return _emit({"volumes": ctrl.evaluate_volumes(), "accounting": ctrl.compute_accounting()})
+
+        if act == "compact":
+            ctrl = jualm_controller.StorageTargetController(broker)
+            return _emit(ctrl.compact_self())
+
+        if act == "bridge-export":
+            ctrl = jualm_controller.StorageTargetController(broker)
+            return _emit(ctrl.export_fileroom_bridge(redact_paths=bool(args.redact_paths)))
+
         return 2
     except (jualm.JualmError, cleanup_classifier.ClassifierRefused) as exc:
         print(json.dumps({"error": getattr(exc, "code", str(exc))}), file=sys.stderr)
@@ -135,7 +309,7 @@ def _run(args) -> int:
 
 
 def add_commands(commands) -> None:
-    parser = commands.add_parser("jualm", help="Universal Artifact Lifecycle Management v1.0 broker and collector")
+    parser = commands.add_parser("jualm", help="Universal Artifact Lifecycle Management 2.0 broker, discovery, and storage controller")
     parser.add_argument("--state-dir", dest="parent_state_dir", help="JUALM broker state directory")
     sub = parser.add_subparsers(dest="jualm_action", required=True)
 
@@ -146,6 +320,7 @@ def add_commands(commands) -> None:
 
     add_state(sub.add_parser("init", help="initialize private JUALM state store"))
     add_state(sub.add_parser("status", help="inspect JUALM roots, sessions, artifacts, and pressure"))
+    add_state(sub.add_parser("providers", help="read-only provider detection; no trust or cleanup authority"))
 
     gr = add_state(sub.add_parser("grant-root", help="authorize a dedicated managed scratch root"))
     gr.add_argument("--path", required=True)
@@ -233,3 +408,119 @@ def add_commands(commands) -> None:
 
     vv = sub.add_parser("vendor-verify", help="verify pinned MIT agent-cleanup vendor manifest")
     vv.set_defaults(func=_run)
+
+    # ---------------- JUALM 2.0 Subparsers ----------------
+    disc = add_state(sub.add_parser("discover", help="run bounded resumable whole-machine historical discovery"))
+    disc.add_argument("--register-defaults", action="store_true")
+    disc.add_argument("--root", action="append", default=[])
+    disc.add_argument("--label")
+    disc.add_argument("--category", default="custom")
+    disc.add_argument("--root-id")
+    disc.add_argument("--steps", type=int, default=1)
+    disc.add_argument("--max-entries", type=int, default=4000)
+    disc.add_argument("--max-seconds", type=float, default=2.5)
+    disc.add_argument("--max-dirs", type=int, default=500)
+    disc.add_argument("--restart", action="store_true")
+    disc.add_argument("--mac-brain-db")
+    disc.add_argument("--coverage", action="store_true")
+
+    anz = add_state(sub.add_parser("analyze", help="run L3/L4 duplicates, supersession, and small-file cluster analysis"))
+    anz.add_argument("--duplicates", action="store_true")
+    anz.add_argument("--supersession", action="store_true")
+    anz.add_argument("--small-files", action="store_true")
+    anz.add_argument("--root-id")
+    anz.add_argument("--min-size", type=int, default=1)
+    anz.add_argument("--min-small-files", type=int, default=25)
+
+    swt = sub.add_parser("scan-worktrees", help="12-point Git worktree safety and reclamation audit")
+    swt.add_argument("--root", action="append", required=True)
+    swt.add_argument("--stale-hours", type=float, default=12.0)
+    swt.add_argument("--max-worktrees", type=int, default=400)
+    swt.set_defaults(func=_run)
+
+    srp = sub.add_parser("scan-repos", help="redundant repository clone equivalence audit")
+    srp.add_argument("--root", action="append", required=True)
+    srp.add_argument("--stale-hours", type=float, default=72.0)
+    srp.set_defaults(func=_run)
+
+    scol = sub.add_parser("scan-colima", help="Colima & Docker physical vs virtual storage audit")
+    scol.set_defaults(func=_run)
+
+    scch = sub.add_parser("scan-caches", help="build & dependency cache audit with regen-cost scoring")
+    scch.add_argument("--root", action="append", default=[])
+    scch.add_argument("--stale-hours", type=float, default=72.0)
+    scch.add_argument("--no-shared", action="store_true")
+    scch.set_defaults(func=_run)
+
+    sarc = sub.add_parser("scan-archives", help="archive & installer extraction verification audit")
+    sarc.add_argument("--root", action="append", required=True)
+    sarc.add_argument("--stale-hours", type=float, default=72.0)
+    sarc.set_defaults(func=_run)
+
+    sagn = add_state(sub.add_parser("scan-agents", help="historical agent artifact & abandoned-session audit"))
+    sagn.add_argument("--stale-hours", type=float, default=48.0)
+
+    enr = add_state(sub.add_parser("enroll", help="trusted Section 5 Legacy Artifact Enrollment Broker"))
+    enr.add_argument("--source-kind", default="discovery_file")
+    enr.add_argument("--path", required=True)
+    enr.add_argument("--category", required=True)
+    enr.add_argument("--decision-class", choices=jualm_intelligence.DECISION_CLASSES, required=True)
+    enr.add_argument("--retained-copy")
+    enr.add_argument("--regeneration-ref")
+    enr.add_argument("--collect", action="store_true")
+    enr.add_argument("--dry-run", action="store_true")
+    enr.add_argument("--recovery-dir")
+
+    rr = add_state(sub.add_parser("restore-recovery", help="collision-safe verified restore of recovery archive item"))
+    rr.add_argument("--recovery-id", required=True)
+
+    pol = sub.add_parser("policy", help="manage JUALM 2.0 category policies, volume targets, and exclusions")
+    pol_sub = pol.add_subparsers(dest="policy_action", required=True)
+    add_state(pol_sub.add_parser("show", help="show policies, targets, pause state, and exclusions"))
+
+    pcat = add_state(pol_sub.add_parser("set-category", help="configure category cleanup policy"))
+    pcat.add_argument("--category", required=True)
+    pcat.add_argument("--mode", choices=("auto_eligible", "review_only", "disabled", "protected_archive_only"), required=True)
+    pcat.add_argument("--allowed-root", action="append")
+    pcat.add_argument("--min-stale-hours", type=float)
+    pcat.add_argument("--require-recovery-copy", action=argparse.BooleanOptionalAction, default=None)
+    pcat.add_argument("--max-batch-bytes", type=int)
+
+    pvol = add_state(pol_sub.add_parser("set-volume-target", help="set per-volume free-space target"))
+    pvol.add_argument("--volume-key", required=True)
+    pvol.add_argument("--mount-path", required=True)
+    pvol.add_argument("--external", action="store_true")
+    pvol.add_argument("--target-free-bytes", type=int)
+    pvol.add_argument("--target-free-percent", type=float)
+    pvol.add_argument("--hysteresis-bytes", type=int, default=jualm_controller.DEFAULT_HYSTERESIS_BYTES)
+
+    pvp = add_state(pol_sub.add_parser("set-volume-pause", help="pause or resume reclamation on one volume"))
+    pvp.add_argument("--volume-key", required=True)
+    pvp.add_argument("--paused", action="store_true")
+
+    pae = add_state(pol_sub.add_parser("add-exclusion", help="add protected path exclusion"))
+    pae.add_argument("--path", required=True)
+    pae.add_argument("--reason", default="owner_protected")
+
+    pre = add_state(pol_sub.add_parser("remove-exclusion", help="remove protected path exclusion"))
+    pre.add_argument("--path", required=True)
+
+    rec = add_state(sub.add_parser("reclaim", help="run L6 Autonomous Storage Target Controller cycle"))
+    rec.add_argument("--execute", action="store_true", help="execute authorized auto_eligible actions (default: dry-run)")
+    rec.add_argument("--root", action="append", default=[])
+    rec.add_argument("--trigger", default="manual_cli")
+    rec.add_argument("--max-actions", type=int, default=25)
+    rec.add_argument("--max-bytes", type=int, default=64 * 1024 * 1024 * 1024)
+    rec.add_argument("--max-seconds", type=float, default=45.0)
+    rec.add_argument("--recovery-dir")
+    rec.add_argument("--no-worktrees", action="store_true")
+    rec.add_argument("--no-caches", action="store_true")
+    rec.add_argument("--no-archives", action="store_true")
+    rec.add_argument("--no-docker-cache", action="store_true")
+    rec.add_argument("--no-enrolled", action="store_true")
+
+    add_state(sub.add_parser("accounting", help="report 13-metric physical storage accounting & net benefit"))
+    add_state(sub.add_parser("compact", help="compact JUALM SQLite DB, WAL, and historical records"))
+
+    be = add_state(sub.add_parser("bridge-export", help="export unified JUALM 2.0 snapshot for File Room Storage Guardian"))
+    be.add_argument("--redact-paths", "--redact", dest="redact_paths", action="store_true")

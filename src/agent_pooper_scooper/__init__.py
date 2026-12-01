@@ -4,4 +4,4 @@ Native inventory is read-only. The separate closed-store collector may remove
 only APS-created artifacts under its owner-approved execution contract.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
