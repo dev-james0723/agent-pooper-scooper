@@ -465,6 +465,163 @@ class JualmServiceAndPressureTests(unittest.TestCase):
             self.assertEqual(pres_tamper["mode"], "unknown_volume_conservative")
             self.assertFalse(pres_tamper["external_ssd_available"])
 
+    def test_large_unknown_keep_backlog_never_starves_sealed_disposable_sweep_and_receipt_totals(self):
+        alloc = self.broker.allocate_task_scratch(
+            task_id="t-starve", session_id="s-starve", producer_id="prod-starve", provider="codex"
+        )
+        sdir = Path(alloc["scratch_dir"])
+        root_id = alloc["root_id"]
+        # Seed 2500 older unknown KEEP rows and 300 older unsealed REGISTERED disposable rows
+        # BEFORE inserting a fresh SEALED+checkpoint_verified scratch file, plus verify SQL indexes exist.
+        with self.broker._tx() as conn:
+            rrow = conn.execute("SELECT volume_id, owner_uid FROM roots WHERE root_id=?", (root_id,)).fetchone()
+            vol_id = rrow["volume_id"]
+            owner_uid = rrow["owner_uid"]
+            unknown_rows = [
+                (
+                    f"art_unk_{i:04d}",
+                    1,
+                    owner_uid,
+                    root_id,
+                    vol_id,
+                    "t-starve",
+                    "s-starve",
+                    "s-starve",
+                    "auto:codex",
+                    "codex",
+                    "unknown",
+                    f"tasks/s-starve/unk_{i:04d}.dat",
+                    f"unk_{i:04d}.dat",
+                    1,
+                    100000 + i,
+                    "regular",
+                    128,
+                    1000,
+                    1000,
+                    "0" * 64,
+                    1,
+                    1,
+                    128,
+                    4096,
+                    "private",
+                    "",
+                    "",
+                    0,
+                    0,
+                    1,
+                    "KEEP",
+                    "unobserved_unregistered",
+                    None,
+                    "2026-01-01T00:00:00.000000Z",
+                    "2026-01-01T00:00:00.000000Z",
+                )
+                for i in range(2500)
+            ]
+            conn.executemany(
+                "INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                unknown_rows,
+            )
+            reg_rows = [
+                (
+                    f"art_reg_{i:04d}",
+                    1,
+                    owner_uid,
+                    root_id,
+                    vol_id,
+                    "t-starve",
+                    "s-starve",
+                    "s-starve",
+                    "prod-starve",
+                    "codex",
+                    "scratch",
+                    f"tasks/s-starve/reg_{i:04d}.tmp",
+                    f"reg_{i:04d}.tmp",
+                    1,
+                    200000 + i,
+                    "regular",
+                    256,
+                    1000,
+                    1000,
+                    "1" * 64,
+                    1,
+                    1,
+                    256,
+                    4096,
+                    "private",
+                    "regen:unsealed",
+                    "",
+                    0,
+                    0,
+                    1,
+                    "REGISTERED",
+                    "",
+                    None,
+                    "2026-01-01T00:01:00.000000Z",
+                    "2026-01-01T00:01:00.000000Z",
+                )
+                for i in range(300)
+            ]
+            conn.executemany(
+                "INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                reg_rows,
+            )
+            idx_names = {
+                r["name"]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+            self.assertIn("idx_artifacts_sweep", idx_names)
+            self.assertIn("idx_receipts_created_at", idx_names)
+            # Simulate upgrading a pre-index DB by dropping sentinel index
+            conn.execute("DROP INDEX idx_receipts_created_at")
+
+        # Now create a newer SEALED + checkpoint_verified scratch artifact (latest updated_at)
+        target = sdir / "fresh-sealed-target.tmp"
+        target.write_bytes(b"fresh-disposable-bytes-" * 32)
+        aid = self.broker.publish_event(
+            event_type="register",
+            event_id="starve-reg-target",
+            producer_id="prod-starve",
+            task_id="t-starve",
+            session_id="s-starve",
+            provider="codex",
+            path=str(target),
+            role="scratch",
+            regeneration_ref="regen:fresh-target",
+        )["artifact_id"]
+        self.broker.publish_event(
+            event_type="seal",
+            event_id="starve-seal-target",
+            producer_id="prod-starve",
+            task_id="t-starve",
+            session_id="s-starve",
+            provider="codex",
+            artifact_id=aid,
+        )
+        self.broker.publish_event(
+            event_type="checkpoint_verified",
+            event_id="starve-chk-target",
+            producer_id="prod-starve",
+            task_id="t-starve",
+            session_id="s-starve",
+            provider="codex",
+            artifact_id=aid,
+        )
+
+        fresh_broker = jualm.JualmBroker(str(self.jualm_dir))
+        sw = fresh_broker.sweep(trigger="starvation_regression", max_seconds=0.5)
+        self.assertEqual(sw["removed_count"], 1)
+        self.assertFalse(target.exists())
+        self.assertEqual(sw["unknown"]["count"], 2500)
+        self.assertEqual(sw["retained"]["by_reason"].get("role_unknown"), 2500)
+        self.assertEqual(sw["retained"]["by_reason"].get("unsealed"), 300)
+        self.assertEqual(sw["retained"]["count"], 300)
+        self.assertLess(sw["elapsed_ms"], 500.0)
+        with fresh_broker._tx() as conn:
+            rebuilt = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_receipts_created_at'"
+            ).fetchone()
+            self.assertIsNotNone(rebuilt)
+
 
 if __name__ == "__main__":
     unittest.main()

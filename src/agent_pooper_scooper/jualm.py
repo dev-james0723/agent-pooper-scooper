@@ -634,6 +634,24 @@ CREATE TABLE IF NOT EXISTS policies (
 );
 """
 
+INDEX_SQL_STATEMENTS = (
+    "CREATE INDEX IF NOT EXISTS idx_artifacts_session_state ON artifacts(session_id, state, role);",
+    "CREATE INDEX IF NOT EXISTS idx_artifacts_sweep ON artifacts(state, role, pinned, updated_at);",
+    "CREATE INDEX IF NOT EXISTS idx_artifacts_root_state ON artifacts(root_id, state, dev);",
+    "CREATE INDEX IF NOT EXISTS idx_artifacts_sha_role ON artifacts(sha256, role, state);",
+    "CREATE INDEX IF NOT EXISTS idx_leases_artifact_state ON leases(artifact_id, state);",
+    "CREATE INDEX IF NOT EXISTS idx_leases_active_expires ON leases(state, expires_at);",
+    "CREATE INDEX IF NOT EXISTS idx_leases_session_state ON leases(session_id, state, holder_id);",
+    "CREATE INDEX IF NOT EXISTS idx_refs_artifact_state ON refs(artifact_id, state);",
+    "CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at);",
+    "CREATE INDEX IF NOT EXISTS idx_ops_state_created ON ops(state, created_at);",
+    "CREATE INDEX IF NOT EXISTS idx_ops_artifact_action ON ops(artifact_id, action, state);",
+    "CREATE INDEX IF NOT EXISTS idx_outbox_session_state ON outbox(session_id, state);",
+    "CREATE INDEX IF NOT EXISTS idx_receipts_created_at ON receipts(created_at);",
+)
+
+SCHEMA_SQL = SCHEMA_SQL + "\n".join(INDEX_SQL_STATEMENTS) + "\n"
+
 
 class JualmBroker:
     """Durable, generation-fenced Universal Artifact Lifecycle broker and collector."""
@@ -658,6 +676,7 @@ class JualmBroker:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
             if "scan_truncated" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN scan_truncated INTEGER NOT NULL DEFAULT 0")
+            broker._indexes_ensured = True
             now = _utc_now()
             conn.execute(
                 "INSERT OR IGNORE INTO policies VALUES(?,?,?)",
@@ -697,6 +716,20 @@ class JualmBroker:
         self.db_path = os.path.join(self.state_dir, "jualm.sqlite3")
         self.lock_path = os.path.join(self.state_dir, "broker.lock")
         self._mutex = threading.RLock()
+        self._indexes_ensured = False
+
+    def _ensure_indexes(self, conn: sqlite3.Connection) -> None:
+        if self._indexes_ensured:
+            return
+        if (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_receipts_created_at'"
+            ).fetchone()
+            is None
+        ):
+            for stmt in INDEX_SQL_STATEMENTS:
+                conn.execute(stmt)
+        self._indexes_ensured = True
 
     def close(self) -> None:
         return None
@@ -1203,6 +1236,7 @@ class JualmBroker:
     def prepare_browser_context(self, session_id: str) -> dict:
         _check_id(session_id, "session_id")
         with self._tx() as conn:
+            self._ensure_indexes(conn)
             sess = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
             if sess is None:
                 raise JualmError("unknown_session", session_id)
@@ -1315,6 +1349,7 @@ class JualmBroker:
         )
 
         with self._tx() as conn:
+            self._ensure_indexes(conn)
             prior = conn.execute("SELECT * FROM events WHERE event_id=?", (event_id,)).fetchone()
             if prior is None and sequence is not None:
                 prior = conn.execute(
@@ -1788,10 +1823,11 @@ class JualmBroker:
         sample_basenames: list[str] = []
         op_id = "op_" + uuid.uuid4().hex[:16]
 
-        def bump_reason(reason: str) -> None:
-            retained_reasons[reason] = retained_reasons.get(reason, 0) + 1
+        def bump_reason(reason: str, count: int = 1) -> None:
+            retained_reasons[reason] = retained_reasons.get(reason, 0) + count
 
         with self._tx() as conn:
+            self._ensure_indexes(conn)
             self._reconcile_reboot_mount_identities(conn)
             gpause = self._get_policy(conn, "global_pause").get("paused", False)
             roots_map = {r["root_id"]: dict(r) for r in conn.execute("SELECT * FROM roots").fetchall()}
@@ -1812,13 +1848,54 @@ class JualmBroker:
                     (now_iso, ov["artifact_id"]),
                 )
 
-            query = "SELECT * FROM artifacts WHERE state NOT IN ('VERIFIED_REMOVED','QUARANTINED')"
-            params: tuple = ()
-            if session_id:
-                query += " AND session_id=?"
-                params = (session_id,)
-            query += " ORDER BY updated_at ASC"
-            candidates = conn.execute(query, params).fetchall()
+            scope_filter = " AND a.session_id=?" if session_id else ""
+            scope_params: tuple = (session_id,) if session_id else ()
+
+            if gpause:
+                paused_total = conn.execute(
+                    f"SELECT COUNT(*) AS c FROM artifacts a WHERE a.state NOT IN ('VERIFIED_REMOVED','QUARANTINED'){scope_filter}",
+                    scope_params,
+                ).fetchone()["c"]
+                if paused_total:
+                    bump_reason("global_paused", int(paused_total))
+                candidates = []
+            else:
+                non_actionable_rows = conn.execute(
+                    "SELECT "
+                    "(CASE WHEN r.root_id IS NULL OR r.ac_owned != 0 OR r.canary_verified = 0 OR r.paused != 0 THEN 1 ELSE 0 END) AS root_blocked, "
+                    "a.state, a.pinned, a.role, a.keep_reason, COUNT(*) AS cnt "
+                    "FROM artifacts a LEFT JOIN roots r ON a.root_id = r.root_id "
+                    f"WHERE a.state NOT IN ('VERIFIED_REMOVED','QUARANTINED'){scope_filter} "
+                    "AND (r.root_id IS NULL OR r.ac_owned != 0 OR r.canary_verified = 0 OR r.paused != 0 "
+                    "     OR a.state = 'REVIEW' OR a.pinned != 0 OR a.role NOT IN ('scratch','derived')) "
+                    "GROUP BY root_blocked, a.state, a.pinned, a.role, a.keep_reason",
+                    scope_params,
+                ).fetchall()
+                for srow in non_actionable_rows:
+                    cnt = int(srow["cnt"])
+                    if srow["root_blocked"]:
+                        bump_reason("root_paused_or_unverified", cnt)
+                    elif srow["state"] == "REVIEW":
+                        bump_reason(srow["keep_reason"] or "review_required", cnt)
+                    elif srow["pinned"]:
+                        bump_reason("pinned", cnt)
+                    else:
+                        bump_reason(f"role_{srow['role']}", cnt)
+
+                candidates = conn.execute(
+                    "SELECT a.* FROM artifacts a JOIN roots r ON a.root_id = r.root_id "
+                    f"WHERE a.state NOT IN ('VERIFIED_REMOVED','QUARANTINED','REVIEW'){scope_filter} "
+                    "AND a.pinned = 0 AND a.role IN ('scratch','derived') "
+                    "AND r.ac_owned = 0 AND r.canary_verified = 1 AND r.paused = 0 "
+                    "ORDER BY "
+                    "CASE "
+                    "  WHEN a.sealed_at IS NOT NULL AND a.checkpoint_verified = 1 AND a.state IN ('SEALED','ELIGIBLE','RESERVED','WAITING_REFS') THEN 0 "
+                    "  WHEN a.sealed_at IS NOT NULL AND a.state IN ('SEALED','ELIGIBLE','RESERVED','WAITING_REFS') THEN 1 "
+                    "  WHEN a.state = 'KEEP' THEN 2 "
+                    "  ELSE 3 "
+                    "END ASC, a.updated_at ASC",
+                    scope_params,
+                ).fetchall()
 
             before_by_dev: dict[int, int] = {}
             probe_specs_by_dev: dict[int, tuple[str, int | None, int | None]] = {}
@@ -2124,6 +2201,17 @@ class JualmBroker:
                         ):
                             target_dev = root_dev_map[cand["root_id"]]
                             break
+                    if target_dev is None and gpause:
+                        trow = conn.execute(
+                            "SELECT a.root_id FROM artifacts a JOIN roots r ON a.root_id = r.root_id "
+                            "WHERE a.role IN ('scratch','derived') AND a.sealed_at IS NOT NULL "
+                            "AND a.state NOT IN ('VERIFIED_REMOVED','QUARANTINED','KEEP','REVIEW') "
+                            f"AND a.pinned = 0 AND r.ac_owned = 0 AND r.canary_verified = 1 AND r.paused = 0{scope_filter} "
+                            "ORDER BY a.updated_at ASC LIMIT 1",
+                            scope_params,
+                        ).fetchone()
+                        if trow is not None and trow["root_id"] in root_dev_map:
+                            target_dev = root_dev_map[trow["root_id"]]
                 if target_dev is None and root_dev_map:
                     target_dev = next(iter(root_dev_map.values()))
                 if target_dev is None:
@@ -2198,16 +2286,42 @@ class JualmBroker:
         provider = sess_row["provider"] if sess_row else "aps"
         eff_sess = session_id or "global"
 
-        all_rows = conn.execute(f"SELECT role, state, logical_bytes, allocated_bytes FROM artifacts {scope_where}", scope_params).fetchall()
-        gen_count = len(all_rows)
-        gen_logical = sum(r["logical_bytes"] for r in all_rows)
-        gen_alloc = sum(r["allocated_bytes"] for r in all_rows)
+        grouped = conn.execute(
+            f"SELECT role, state, COUNT(*) AS c, "
+            f"COALESCE(SUM(logical_bytes), 0) AS lb, "
+            f"COALESCE(SUM(allocated_bytes), 0) AS ab "
+            f"FROM artifacts {scope_where} GROUP BY role, state",
+            scope_params,
+        ).fetchall()
+        gen_count = 0
+        gen_logical = 0
+        gen_alloc = 0
         by_role: dict[str, int] = {}
-        for r in all_rows:
-            by_role[r["role"]] = by_role.get(r["role"], 0) + 1
-
-        retained_rows = [r for r in all_rows if r["state"] not in ("VERIFIED_REMOVED",) and r["role"] != "unknown"]
-        unknown_rows = [r for r in all_rows if r["role"] == "unknown" or r["state"] == "REVIEW"]
+        cum_removed_count = 0
+        cum_removed_logical = 0
+        retained_count = 0
+        retained_logical = 0
+        unknown_count = 0
+        unknown_bytes = 0
+        for r in grouped:
+            role = r["role"]
+            st_val = r["state"]
+            c = int(r["c"])
+            lb = int(r["lb"])
+            ab = int(r["ab"])
+            gen_count += c
+            gen_logical += lb
+            gen_alloc += ab
+            by_role[role] = by_role.get(role, 0) + c
+            if st_val == "VERIFIED_REMOVED":
+                cum_removed_count += c
+                cum_removed_logical += lb
+            if st_val != "VERIFIED_REMOVED" and role != "unknown":
+                retained_count += c
+                retained_logical += lb
+            if role == "unknown" or st_val == "REVIEW":
+                unknown_count += c
+                unknown_bytes += lb
 
         free_delta = (free_after - free_before) if (free_before is not None and free_after is not None and mode_reclaims(removed_count)) else (
             (free_after - free_before) if (free_before is not None and free_after is not None) else None
@@ -2216,7 +2330,7 @@ class JualmBroker:
             status = "ACTIVE_REMOVED"
         elif quarantined_count > 0:
             status = "QUARANTINED_NO_RECLAIM"
-        elif unknown_rows:
+        elif unknown_count > 0:
             status = "RETAINED_WITH_REVIEW"
         else:
             status = "ACTIVE_NOOP_OR_RETAINED"
@@ -2251,21 +2365,21 @@ class JualmBroker:
                 "count": removed_count,
                 "logical_bytes": removed_logical,
                 "allocated_bytes": removed_allocated,
-                "cumulative_session_count": sum(1 for r in all_rows if r["state"] == "VERIFIED_REMOVED"),
-                "cumulative_session_logical_bytes": sum(r["logical_bytes"] for r in all_rows if r["state"] == "VERIFIED_REMOVED"),
+                "cumulative_session_count": cum_removed_count,
+                "cumulative_session_logical_bytes": cum_removed_logical,
             },
             "quarantined": {
                 "count": quarantined_count,
                 "reclaimed_bytes": 0,
             },
             "retained": {
-                "count": len(retained_rows),
-                "logical_bytes": sum(r["logical_bytes"] for r in retained_rows),
+                "count": retained_count,
+                "logical_bytes": retained_logical,
                 "by_reason": retained_reasons,
             },
             "unknown": {
-                "count": len(unknown_rows),
-                "bytes": sum(r["logical_bytes"] for r in unknown_rows),
+                "count": unknown_count,
+                "bytes": unknown_bytes,
                 "completeness": completeness,
             },
             "capacity": {
@@ -2410,6 +2524,7 @@ class JualmBroker:
         now_ts = time.time()
         now_iso = _utc_now()
         with self._tx() as conn:
+            self._ensure_indexes(conn)
             # Expire stale leases -> REVIEW
             overdue = conn.execute(
                 "SELECT lease_id, artifact_id FROM leases WHERE state='active' AND expires_at <= ?",
@@ -2472,6 +2587,7 @@ class JualmBroker:
         """Bounded scan of a session's dedicated scratch_dir to register unobserved files safely."""
         _check_id(session_id, "session_id")
         with self._tx() as conn:
+            self._ensure_indexes(conn)
             sess = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
             if sess is None or not os.path.isdir(sess["scratch_dir"]):
                 return {"registered_new": 0}
@@ -2715,6 +2831,7 @@ class JualmBroker:
         ts = time.time() if now is None else float(now)
         stale_cutoff_iso = datetime.fromtimestamp(max(0.0, ts - 86400.0 * 7), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         with self._tx() as conn:
+            self._ensure_indexes(conn)
             total_rcpts = conn.execute("SELECT COUNT(*) AS c FROM receipts").fetchone()["c"]
             trimmed = 0
             if total_rcpts > max_receipts:
@@ -2810,6 +2927,7 @@ class JualmBroker:
 
     def status(self) -> dict:
         with self._tx() as conn:
+            self._ensure_indexes(conn)
             roots = [dict(r) for r in conn.execute("SELECT * FROM roots").fetchall()]
             by_state = {
                 row["state"]: {"count": row["c"], "logical_bytes": row["b"] or 0}
