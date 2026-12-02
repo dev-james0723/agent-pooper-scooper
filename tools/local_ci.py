@@ -29,16 +29,26 @@ import time
 
 def _run_step(name: str, cmd: list[str], *, cwd: Path, env: dict[str, str] | None = None, timeout: int = 900) -> dict:
     t0 = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        cwd=str(cwd),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed = round(time.monotonic() - t0, 3)
+        sys.stderr.write(f"[LOCAL-CI TIMEOUT] {name} (limit={timeout}s, elapsed={elapsed}s)\n")
+        for output in (exc.stdout, exc.stderr):
+            if output:
+                if isinstance(output, bytes):
+                    output = output.decode("utf-8", errors="replace")
+                sys.stderr.write(output[-4000:] + "\n")
+        raise RuntimeError(f"step_timed_out:{name}:limit_{timeout}") from exc
     elapsed = round(time.monotonic() - t0, 3)
     if proc.returncode != 0:
         sys.stderr.write(f"[LOCAL-CI FAIL] {name} (exit={proc.returncode}, {elapsed}s)\n")
@@ -51,6 +61,7 @@ def _run_step(name: str, cmd: list[str], *, cwd: Path, env: dict[str, str] | Non
         "name": name,
         "exit_code": 0,
         "seconds": elapsed,
+        "timeout_seconds": timeout,
         "stdout_tail": (proc.stdout or "")[-600:].strip(),
         "stderr_tail": (proc.stderr or "")[-600:].strip(),
     }
@@ -247,7 +258,10 @@ def run_local_ci(
     include_case_sensitive_apfs: bool = True,
     wheel_out: Path | None = None,
     receipt_out: Path | None = None,
+    unit_timeout_seconds: int = 900,
 ) -> dict:
+    if type(unit_timeout_seconds) is not int or not 900 <= unit_timeout_seconds <= 3600:
+        raise ValueError("unit_timeout_seconds_must_be_between_900_and_3600")
     repo = repo.resolve()
     py = os.path.abspath(python_exe or sys.executable)
     head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo), text=True).strip()
@@ -274,7 +288,7 @@ def run_local_ci(
             [py, "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
             cwd=repo,
             env=base_env,
-            timeout=900,
+            timeout=unit_timeout_seconds,
         )
     )
     steps.append(
@@ -402,6 +416,7 @@ def run_local_ci(
         "wheel_sha256": wheel_sha256,
         "python": py,
         "platform": sys.platform,
+        "unit_timeout_seconds": unit_timeout_seconds,
         "total_seconds": round(time.monotonic() - started, 3),
         "steps": steps,
     }
@@ -419,6 +434,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-case-sensitive-apfs", action="store_true")
     parser.add_argument("--wheel-out", type=Path, help="Optional destination path to save built wheel")
     parser.add_argument("--receipt-out", type=Path, help="Optional destination path to save JSON CI receipt")
+    parser.add_argument("--unit-timeout-seconds", type=int, default=900,
+                        help="Aggregate unit-suite deadline, 900–3600 seconds (default: 900)")
     args = parser.parse_args(argv)
     receipt = run_local_ci(
         args.repo,
@@ -426,6 +443,7 @@ def main(argv: list[str] | None = None) -> int:
         include_case_sensitive_apfs=not args.skip_case_sensitive_apfs,
         wheel_out=args.wheel_out,
         receipt_out=args.receipt_out,
+        unit_timeout_seconds=args.unit_timeout_seconds,
     )
     print(json.dumps(receipt, indent=2))
     return 0

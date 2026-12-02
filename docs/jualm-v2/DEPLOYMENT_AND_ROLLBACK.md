@@ -8,6 +8,12 @@ Run the canonical offline Local CI pipeline from a clean committed HEAD:
 python3 tools/local_ci.py --repo . --wheel-out /tmp/agent_pooper_scooper-0.4.0-py3-none-any.whl
 ```
 
+The aggregate Python-suite deadline defaults to 900 seconds. On a slower host,
+`--unit-timeout-seconds 1800` allows a longer bounded run (maximum 3600 seconds).
+The receipt records the requested deadline and elapsed time; individual test and
+operation deadlines are unchanged. A timeout fails the gate and retains partial
+diagnostic output.
+
 This verifies:
 - `tools/publication_gate.py` (public-repo hygiene, zero secrets/user-paths, noreply commit identities across unpushed commits)
 - Complete `unittest` regression, adversarial concurrency, fault-injection, `AT01`–`AT38`, and `PSI-T01`–`PSI-T25` suites
