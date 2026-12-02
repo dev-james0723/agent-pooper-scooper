@@ -283,6 +283,28 @@ class InflightCollector:
                 # possibly delivered effect; fail closed, never auto-retry.
                 summary["errors"] += 1
                 if approved:
+                    if isinstance(exc, AuthorityError) and exc.code == "reviewed_revision_changed":
+                        try:
+                            cancelled = self.owner.cancel_undispatched_inflight(
+                                task_id, scope_id, operation_id, grant["approval_id"],
+                                expected_revision=plan["revision"], plan_digest=plan["plan_digest"],
+                                deadline=deadline)
+                            if (not isinstance(cancelled, dict)
+                                    or cancelled.get("status") != "CANCELLED_UNDISPATCHED"
+                                    or any(cancelled.get(key) != value for key, value in {
+                                        "task_id": task_id, "scope_id": scope_id,
+                                        "operation_id": operation_id, "approval_id": grant["approval_id"],
+                                        "plan_digest": plan["plan_digest"], "revision": plan["revision"],
+                                        "artifact_id": candidate["artifact_ids"][0],
+                                        "removed_objects": 0, "removed_bytes": 0}.items())):
+                                raise InflightGCError("undispatched cancellation unverified")
+                        except BaseException:
+                            pass  # Any missing proof or uncertain ACK keeps the review block.
+                        else:
+                            summary["stale_plans"] += 1
+                            summary["effects_not_attempted"] += 1
+                            self._failed_grants.pop(task_id, None)
+                            continue
                     # Once a grant exists, a timeout/unknown/partial effect is
                     # NOT safely replayable. Require a fresh owner scope review.
                     self._block_for_review(task_id, scope_id)
