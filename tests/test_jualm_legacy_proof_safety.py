@@ -573,23 +573,41 @@ class LegacyProofSafetyTests(unittest.TestCase):
 
     def test_refused_final_managed_proof_restores_only_no_effect_reservation(self):
         target, aid, _ = self.managed()
-        rec = self.managed_enrollment(target)
+        inspect = self.enroller._is_path_open_by_process
         proof = jualm_intelligence.verified_managed_disposable_proof
+        refused_ops = []
+
+        def inspect_fixture(path, *, own_fd=None):
+            if path == str(target):
+                return False
+            return inspect(path, own_fd=own_fd)
 
         def refuse_reserved(broker, conn, path, **kwargs):
             artifact, reason = proof(broker, conn, path, **kwargs)
-            if kwargs.get("reservation_op_id"):
+            op_id = kwargs.get("reservation_op_id")
+            if op_id:
                 self.assertIsNotNone(artifact)
+                refused_ops.append(op_id)
                 return None, "fixture_final_proof_refused"
             return artifact, reason
 
-        with mock.patch.object(jualm_intelligence, "verified_managed_disposable_proof", side_effect=refuse_reserved):
+        with (
+            mock.patch.object(self.enroller, "_is_path_open_by_process", side_effect=inspect_fixture),
+            mock.patch.object(jualm_intelligence, "verified_managed_disposable_proof", side_effect=refuse_reserved),
+        ):
+            rec = self.managed_enrollment(target)
+            self.assertEqual(rec["state"], "VERIFIED_ELIGIBLE", rec)
             result = self.enroller.collect_enrolled_file(rec["enrollment_id"])
+        self.assertEqual(result["status"], "KEEP_FINAL_FENCE_CHANGED", result)
+        self.assertEqual(result["reason"], "fixture_final_proof_refused", result)
         self.assertEqual(result["actual_outcome"], "RETAINED", result)
+        self.assertEqual(result["removed_bytes"], 0, result)
         self.assertTrue(target.exists())
         self.assertIn(self.broker.get_artifact(aid)["state"], ("SEALED", "ELIGIBLE", "WAITING_REFS"))
+        self.assertEqual(len(refused_ops), 1, result)
         with self.broker._tx() as conn:
-            self.assertEqual(conn.execute("SELECT state FROM ops WHERE artifact_id=?", (aid,)).fetchone()[0], "reconciled")
+            reserved = conn.execute("SELECT op_id, state FROM ops WHERE artifact_id=?", (aid,)).fetchall()
+        self.assertEqual([tuple(row) for row in reserved], [(refused_ops[0], "reconciled")], result)
 
     def test_category_byte_budget_blocks_legacy_before_effect(self):
         target, aid, _ = self.managed()

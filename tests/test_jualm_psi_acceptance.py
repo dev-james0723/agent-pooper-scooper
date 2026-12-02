@@ -1318,6 +1318,18 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         Path(canon).write_bytes(data)
         Path(dup).write_bytes(data)
         _age_path(dup, 100.0)
+        inspect = self.enroll._is_path_open_by_process
+
+        def inspect_fixture(path, *, own_fd=None):
+            if path == dup:
+                return False
+            return inspect(path, own_fd=own_fd)
+
+        # The recovery fixture has no foreign readers. Native reader tests
+        # exercise descriptor visibility independently of this headroom check.
+        inspection = mock.patch.object(self.enroll, "_is_path_open_by_process", side_effect=inspect_fixture)
+        self.addCleanup(inspection.stop)
+        inspection.start()
         self.ctrl.set_category_policy(
             "verified_duplicates",
             mode="auto_eligible",
@@ -1334,6 +1346,7 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
             decision_class=jualm_intelligence.CLASS_B,
             retained_copy_path=canon,
         )
+        self.assertEqual(enr["state"], "VERIFIED_ELIGIBLE", enr)
 
         # Insufficient headroom retains source safely
         insuff = self.enroll.collect_enrolled_file(
@@ -1343,9 +1356,10 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
             min_recovery_headroom_bytes=10**18,
             expected_policy_rev=3,
         )
-        self.assertEqual(insuff["status"], "KEEP_RECOVERY_COPY_INSUFFICIENT_SPACE")
+        self.assertEqual(insuff["status"], "KEEP_RECOVERY_COPY_INSUFFICIENT_SPACE", insuff)
         self.assertEqual(insuff["actual_outcome"], "RETAINED")
-        self.assertTrue(os.path.exists(dup))
+        self.assertEqual(insuff["removed_bytes"], 0, insuff)
+        self.assertEqual(Path(dup).read_bytes(), data)
 
         # Expected policy_rev mismatch fails closed (PSI-T23)
         rev_bad = self.enroll.collect_enrolled_file(enr["enrollment_id"], expected_policy_rev=999)
