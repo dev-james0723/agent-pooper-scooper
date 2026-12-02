@@ -129,7 +129,7 @@ class CacheProvenanceSafetyTests(unittest.TestCase):
             source_kind="build_cache", target_path=str(content), category="build_caches",
             decision_class=jualm_intelligence.CLASS_A,
         )
-        self.assertNotEqual(legacy["state"], "ELIGIBLE", legacy)
+        self.assertNotEqual(legacy["state"], "VERIFIED_ELIGIBLE", legacy)
         self.assertTrue(content.exists())
 
     def test_member_disappearance_during_remove_is_unknown_not_success(self):

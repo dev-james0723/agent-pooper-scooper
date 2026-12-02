@@ -1611,9 +1611,16 @@ class LegacyEnrollmentBroker:
                             "SELECT a.artifact_id FROM artifacts a JOIN roots r ON r.root_id=a.root_id "
                             "WHERE r.path || '/' || a.relative_path=?", (target_path,),
                         ).fetchall()
+                        # SQL path equality can miss APFS case/Unicode aliases.
+                        # Any canonical or physical containment in a registered
+                        # root (including paused roots) still requires exact L1 proof.
+                        in_registered_root = any(
+                            jualm_discovery.path_matches_prefix(target_path, root["path"])
+                            for root in conn.execute("SELECT path FROM roots")
+                        )
                         if len(registered) > 1:
                             mid_proof = "managed_artifact_registration_ambiguous"
-                        elif registered or rec["decision_class"] == CLASS_A:
+                        elif registered or in_registered_root or rec["decision_class"] == CLASS_A:
                             managed_art, mid_proof = verified_managed_disposable_proof(self.broker, conn, target_path)
                         else:
                             mid_proof = ""

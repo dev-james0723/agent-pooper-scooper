@@ -417,6 +417,52 @@ class LegacyProofSafetyTests(unittest.TestCase):
         self.assertTrue(target.exists())
         self.assertEqual(self.broker.get_artifact(aid)["role"], "canonical")
 
+    def test_native_case_alias_cannot_bypass_canonical_or_paused_registered_root(self):
+        target, aid, _ = self.managed()
+        alias = target.with_name(target.name.upper())
+        if not alias.exists() or not os.path.samefile(target, alias):
+            self.skipTest("requires a case-insensitive filesystem")
+        kept = self.file("kept-case-alias.txt", target.read_bytes())
+        with self.broker._tx() as conn:
+            conn.execute("UPDATE artifacts SET role='canonical', state='KEEP' WHERE artifact_id=?", (aid,))
+        for paused in (0, 1):
+            with self.subTest(root_paused=paused):
+                with self.broker._tx() as conn:
+                    conn.execute("UPDATE roots SET paused=?", (paused,))
+                rec = self.enroller.enroll_file(
+                    source_kind="discovery_file", target_path=str(alias), category="verified_duplicates",
+                    decision_class=B, retained_copy_path=str(kept))
+                with self.broker._tx() as conn:
+                    conn.execute("UPDATE enrollment_records SET state='VERIFIED_ELIGIBLE', decision_class=? WHERE enrollment_id=?", (B, rec["enrollment_id"]))
+                result = self.enroller.collect_enrolled_file(rec["enrollment_id"])
+                self.assertEqual(result["actual_outcome"], "RETAINED", result)
+                self.assertEqual(target.read_bytes(), kept.read_bytes())
+                self.assertTrue(os.path.samefile(target, alias))
+                self.assertEqual(self.broker.get_artifact(aid)["state"], "KEEP")
+                with self.broker._tx() as conn:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM ops WHERE artifact_id=?", (aid,)).fetchone()[0], 0)
+
+    def test_native_unicode_alias_cannot_bypass_registered_evidence(self):
+        existing, _, common = self.managed()
+        target = existing.with_name("caf\u00e9.log")
+        target.write_bytes(b"unique registered evidence content")
+        alias = target.with_name("cafe\u0301.log")
+        if not alias.exists() or not os.path.samefile(target, alias):
+            self.skipTest("requires a normalization-insensitive filesystem")
+        aid = self.broker.publish_event(
+            event_type="register", event_id="unicode-register", sequence=4,
+            path=str(target), role="evidence", **common)["artifact_id"]
+        kept = self.file("kept-unicode-alias.txt", target.read_bytes())
+        rec = self.enroller.enroll_file(
+            source_kind="discovery_file", target_path=str(alias), category="verified_duplicates",
+            decision_class=B, retained_copy_path=str(kept))
+        with self.broker._tx() as conn:
+            conn.execute("UPDATE enrollment_records SET state='VERIFIED_ELIGIBLE', decision_class=? WHERE enrollment_id=?", (B, rec["enrollment_id"]))
+        result = self.enroller.collect_enrolled_file(rec["enrollment_id"])
+        self.assertEqual(result["actual_outcome"], "RETAINED", result)
+        self.assertEqual(target.read_bytes(), kept.read_bytes())
+        self.assertEqual(self.broker.get_artifact(aid)["role"], "evidence")
+
     def test_managed_class_b_collects_through_same_artifact_reservation(self):
         target, aid, _ = self.managed()
         kept = self.file("kept-managed.txt", target.read_bytes())
