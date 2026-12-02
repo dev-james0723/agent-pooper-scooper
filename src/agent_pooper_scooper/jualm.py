@@ -660,7 +660,10 @@ class JualmBroker:
     """Durable, generation-fenced Universal Artifact Lifecycle broker and collector."""
 
     @classmethod
-    def initialize(cls, state_dir: str) -> "JualmBroker":
+    def initialize(
+        cls, state_dir: str, *, migration_backup_path: str | os.PathLike[str] | None = None
+    ) -> "JualmBroker":
+        """Initialize the broker. Only a pre-v21 upgrade uses the optional backup path."""
         norm = os.path.normpath(os.path.abspath(state_dir))
         parent = Path(norm).parent
         parent.mkdir(parents=True, exist_ok=True)
@@ -684,7 +687,9 @@ class JualmBroker:
         with broker._tx() as conn:
             conn.executescript(SCHEMA_SQL)
             from . import jualm_discovery
-            jualm_discovery.ensure_v2_schema(conn, db_path=broker.db_path)
+            jualm_discovery.ensure_v2_schema(
+                conn, db_path=broker.db_path, migration_backup_path=migration_backup_path
+            )
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
             if "scan_truncated" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN scan_truncated INTEGER NOT NULL DEFAULT 0")

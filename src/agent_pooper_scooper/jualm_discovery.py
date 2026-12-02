@@ -572,13 +572,19 @@ def path_matches_prefix(path: str, prefix: str) -> bool:
     return False
 
 
-def ensure_v2_schema(conn: sqlite3.Connection, *, db_path: str | None = None) -> None:
+def ensure_v2_schema(
+    conn: sqlite3.Connection, *, db_path: str | None = None,
+    migration_backup_path: str | os.PathLike[str] | None = None,
+) -> None:
     """Idempotently install additive JUALM 2.0/2.1 tables inside the active SQLite transaction.
 
     Uses ``conn.execute()`` statement-by-statement instead of ``conn.executescript()``
     so active ``BEGIN IMMEDIATE`` transactions are NEVER implicitly committed.
     Before upgrading an existing pre-v2.1 database with rows, validates
     ``PRAGMA integrity_check`` and writes an atomic 0600 backup copy once.
+    An explicit destination must be a normalized physical absolute path in an
+    existing private directory owned by this user. The caller must independently
+    establish that the parent namespace and its mount remain under its control.
     """
     if db_path is None:
         # Standalone engines may call this without a broker path. On-disk
@@ -588,7 +594,9 @@ def ensure_v2_schema(conn: sqlite3.Connection, *, db_path: str | None = None) ->
         r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     }
     if db_path and "artifacts" in existing_tables and "task_lifecycle" not in existing_tables:
-        stage_bak = None
+        parent_fd = None
+        stage_fd = None
+        stage_name = None
         ro_conn = None
         try:
             dst_st = os.lstat(db_path)
@@ -598,6 +606,25 @@ def ensure_v2_schema(conn: sqlite3.Connection, *, db_path: str | None = None) ->
             if not chk or str(chk[0]).lower() != "ok":
                 raise jualm.JualmError("sqlite_pre_migration_integrity_check_failed")
             bak_path = db_path + ".pre-v21.bak"
+            if migration_backup_path is not None:
+                try:
+                    bak_path = os.fspath(migration_backup_path)
+                except TypeError:
+                    raise jualm.JualmError("sqlite_pre_migration_backup_path_invalid") from None
+                if (not isinstance(bak_path, str) or not bak_path.startswith("/") or bak_path.startswith("//")
+                        or bak_path == "/" or os.path.normpath(bak_path) != bak_path):
+                    raise jualm.JualmError("sqlite_pre_migration_backup_path_invalid")
+            parent_fd, backup_name = disk._open_parent(bak_path)
+            parent = os.fstat(parent_fd)
+            if migration_backup_path is not None:
+                if parent.st_uid != os.getuid() or stat.S_IMODE(parent.st_mode) & 0o077:
+                    raise jualm.JualmError("sqlite_pre_migration_backup_parent_not_private")
+                source_dir = os.stat(os.path.dirname(db_path) or ".")
+                source_name = os.path.basename(db_path)
+                if os.path.samestat(parent, source_dir) and canonical_path_key(backup_name) in {
+                    canonical_path_key(source_name + suffix) for suffix in ("", "-wal", "-shm", "-journal")
+                }:
+                    raise jualm.JualmError("sqlite_pre_migration_backup_path_is_source")
             uri_src = "file:" + urllib.parse.quote(db_path, safe="/") + "?mode=ro"
             ro_conn = sqlite3.connect(uri_src, uri=True, timeout=5.0)
 
@@ -608,47 +635,113 @@ def ensure_v2_schema(conn: sqlite3.Connection, *, db_path: str | None = None) ->
                     digest.update(b"\n")
                 return digest.hexdigest()
 
-            def verify_backup(path: str) -> None:
-                bst = os.lstat(path)
+            def check_parent() -> None:
+                current_fd, _ = disk._open_parent(bak_path)
+                try:
+                    current = os.fstat(current_fd)
+                    if not os.path.samestat(parent, current) or (
+                        migration_backup_path is not None
+                        and (current.st_uid != os.getuid() or stat.S_IMODE(current.st_mode) & 0o077)
+                    ):
+                        raise jualm.JualmError("sqlite_pre_migration_backup_parent_changed")
+                finally:
+                    os.close(current_fd)
+
+            def entry_stat(name: str) -> os.stat_result:
+                return os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+
+            def backup_uri(name: str, mode: str) -> str:
+                check_parent()
+                path = os.path.join(os.path.dirname(bak_path), name)
+                return "file:" + urllib.parse.quote(path, safe="/") + "?mode=" + mode
+
+            def check_sidecars(name: str) -> None:
+                if migration_backup_path is None:
+                    return
+                for suffix in ("-wal", "-shm", "-journal"):
+                    try:
+                        entry_stat(name + suffix)
+                    except FileNotFoundError:
+                        continue
+                    raise jualm.JualmError("sqlite_pre_migration_backup_has_sidecar")
+
+            def verify_backup(name: str) -> os.stat_result:
+                bst = entry_stat(name)
                 if (not stat.S_ISREG(bst.st_mode) or bst.st_nlink != 1 or bst.st_uid != os.getuid()
-                        or stat.S_IMODE(bst.st_mode) != 0o600 or bst.st_size <= 0):
+                        or stat.S_IMODE(bst.st_mode) != 0o600 or bst.st_size <= 0
+                        or os.path.samestat(bst, dst_st)):
                     raise jualm.JualmError("sqlite_pre_migration_backup_invalid")
-                buri = "file:" + urllib.parse.quote(path, safe="/") + "?mode=ro"
-                backup = sqlite3.connect(buri, uri=True, timeout=5.0)
+                check_sidecars(name)
+                uri = backup_uri(name, "ro")
+                # Explicit backups are verified as standalone files. A normal
+                # read-only SQLite open can create WAL/SHM for a WAL-mode file.
+                if migration_backup_path is not None:
+                    uri += "&immutable=1"
+                backup = sqlite3.connect(uri, uri=True, timeout=5.0)
                 try:
                     check = backup.execute("PRAGMA integrity_check").fetchone()
                     if not check or str(check[0]).lower() != "ok":
                         raise jualm.JualmError("sqlite_pre_migration_backup_integrity_failed")
                     if dump_digest(backup) != dump_digest(ro_conn):
                         raise jualm.JualmError("sqlite_pre_migration_backup_does_not_match_source")
+                    check_parent()
+                    if not os.path.samestat(bst, entry_stat(name)):
+                        raise jualm.JualmError("sqlite_pre_migration_backup_identity_changed")
                 finally:
                     backup.close()
+                return bst
 
-            if os.path.lexists(bak_path):
-                verify_backup(bak_path)
-            else:
-                stage_bak = bak_path + ".tmp-" + uuid.uuid4().hex
-                stage_fd = os.open(stage_bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                os.close(stage_fd)
-                bconn = sqlite3.connect(stage_bak, timeout=5.0)
+            try:
+                entry_stat(backup_name)
+            except FileNotFoundError:
+                check_sidecars(backup_name)
+                name = backup_name + ".tmp-" + uuid.uuid4().hex
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                stage_fd = os.open(name, flags, 0o600, dir_fd=parent_fd)
+                stage_name = name
+                os.fchmod(stage_fd, 0o600)
+                bconn = sqlite3.connect(backup_uri(name, "rw"), uri=True, timeout=5.0)
                 try:
+                    check_parent()
+                    if not os.path.samestat(os.fstat(stage_fd), entry_stat(name)):
+                        raise jualm.JualmError("sqlite_pre_migration_backup_identity_changed")
                     ro_conn.backup(bconn)
+                    if migration_backup_path is not None and bconn.execute(
+                        "PRAGMA journal_mode=DELETE"
+                    ).fetchone()[0] != "delete":
+                        raise jualm.JualmError("sqlite_pre_migration_backup_not_standalone")
                 finally:
                     bconn.close()
-                os.chmod(stage_bak, 0o600)
-                verify_backup(stage_bak)
-                with open(stage_bak, "rb") as saved:
-                    os.fsync(saved.fileno())
+                verify_backup(name)
+                if not os.path.samestat(os.fstat(stage_fd), entry_stat(name)):
+                    raise jualm.JualmError("sqlite_pre_migration_backup_identity_changed")
+                os.fsync(stage_fd)
                 # Publish without replacing an existing backup or following a link.
-                os.link(stage_bak, bak_path, follow_symlinks=False)
-                os.unlink(stage_bak)
-                stage_bak = None
-                pfd, _ = disk._open_parent(bak_path)
+                os.link(name, backup_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+                if not os.path.samestat(os.fstat(stage_fd), entry_stat(name)):
+                    raise jualm.JualmError("sqlite_pre_migration_backup_identity_changed")
+                os.unlink(name, dir_fd=parent_fd)
+                stage_name = None
+                executor_platform.sync_directory(parent_fd)
+                if not os.path.samestat(os.fstat(stage_fd), entry_stat(backup_name)):
+                    raise jualm.JualmError("sqlite_pre_migration_backup_identity_changed")
+            verified = verify_backup(backup_name)
+            if stage_fd is None:
+                # A preceding attempt may have published this backup and
+                # failed to sync the directory. Sync the verified inode and
+                # its parent before an explicit retry can change the schema.
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(backup_name, flags, dir_fd=parent_fd)
                 try:
-                    executor_platform.sync_directory(pfd)
+                    if not os.path.samestat(verified, os.fstat(fd)):
+                        raise jualm.JualmError("sqlite_pre_migration_backup_identity_changed")
+                    os.fsync(fd)
+                    executor_platform.sync_directory(parent_fd)
+                    check_parent()
+                    if not os.path.samestat(verified, entry_stat(backup_name)):
+                        raise jualm.JualmError("sqlite_pre_migration_backup_identity_changed")
                 finally:
-                    os.close(pfd)
-                verify_backup(bak_path)
+                    os.close(fd)
         except jualm.JualmError:
             raise
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -656,11 +749,16 @@ def ensure_v2_schema(conn: sqlite3.Connection, *, db_path: str | None = None) ->
         finally:
             if ro_conn is not None:
                 ro_conn.close()
-            if stage_bak is not None:
-                try:
-                    os.unlink(stage_bak)
-                except OSError:
-                    pass
+            if stage_fd is not None:
+                if stage_name is not None:
+                    try:
+                        if os.path.samestat(os.fstat(stage_fd), entry_stat(stage_name)):
+                            os.unlink(stage_name, dir_fd=parent_fd)
+                    except OSError:
+                        pass
+                os.close(stage_fd)
+            if parent_fd is not None:
+                os.close(parent_fd)
 
     for stmt in _SCHEMA_V2_STATEMENTS:
         conn.execute(stmt)

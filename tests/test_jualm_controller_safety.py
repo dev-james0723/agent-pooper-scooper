@@ -357,14 +357,14 @@ class MigrationBackupSafetyTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT artifact_id FROM artifacts").fetchone()[0], "preserved")
 
     def test_backup_chmod_failure_blocks_all_schema_mutation(self):
-        with mock.patch.object(jualm_discovery.os, "chmod", side_effect=PermissionError("blocked")):
+        with mock.patch.object(jualm_discovery.os, "fchmod", side_effect=PermissionError("blocked")):
             with self.assertRaisesRegex(jualm.JualmError, "sqlite_pre_migration_backup_failed"):
                 jualm_discovery.ensure_v2_schema(self.conn, db_path=self.path)
         self.assert_not_migrated()
         self.assertFalse(os.path.lexists(self.path + ".pre-v21.bak"))
 
     def test_omitted_database_path_cannot_bypass_backup_failure(self):
-        with mock.patch.object(jualm_discovery.os, "chmod", side_effect=PermissionError("blocked")):
+        with mock.patch.object(jualm_discovery.os, "fchmod", side_effect=PermissionError("blocked")):
             with self.assertRaisesRegex(jualm.JualmError, "sqlite_pre_migration_backup_failed"):
                 jualm_discovery.ensure_v2_schema(self.conn)
         self.assert_not_migrated()
@@ -391,6 +391,134 @@ class MigrationBackupSafetyTests(unittest.TestCase):
             self.assertEqual(copied.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(copied.execute("SELECT artifact_id FROM artifacts").fetchone()[0], "preserved")
             self.assertIsNone(copied.execute("SELECT 1 FROM sqlite_master WHERE name='task_lifecycle'").fetchone())
+        self.assertIsNotNone(self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='task_lifecycle'").fetchone())
+
+    def test_broker_initialization_writes_backup_only_to_selected_directory(self):
+        root = Path(self.path).parent
+        state = root / "broker"
+        state.mkdir(mode=0o700)
+        db = state / "jualm.sqlite3"
+        conn = sqlite3.connect(db)
+        try:
+            conn.executescript(jualm.SCHEMA_SQL + jualm_discovery.SCHEMA_V2_SQL)
+            conn.execute("INSERT INTO policies VALUES ('fixture', '{}', 'fixture')")
+            conn.commit()
+        finally:
+            conn.close()
+        recovery = root / "recovery"
+        recovery.mkdir(mode=0o700)
+        backup = recovery / "legacy.sqlite3"
+        protected = recovery / "protected"
+        protected.write_bytes(b"keep this unrelated file")
+
+        broker = jualm.JualmBroker.initialize(str(state), migration_backup_path=backup)
+
+        self.assertFalse(Path(str(db) + ".pre-v21.bak").exists())
+        self.assertEqual({p.name for p in recovery.iterdir()}, {backup.name, protected.name})
+        self.assertEqual(protected.read_bytes(), b"keep this unrelated file")
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        saved = sqlite3.connect(backup)
+        try:
+            self.assertEqual(saved.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(saved.execute("SELECT body_json FROM policies WHERE policy_key='fixture'").fetchone()[0], "{}")
+            self.assertIsNone(saved.execute("SELECT 1 FROM sqlite_master WHERE name='task_lifecycle'").fetchone())
+        finally:
+            saved.close()
+        with broker._tx() as migrated:
+            self.assertIsNotNone(migrated.execute("SELECT 1 FROM sqlite_master WHERE name='task_lifecycle'").fetchone())
+
+    def test_explicit_backup_refuses_untrusted_paths_and_preserves_files(self):
+        root = Path(self.path).parent
+        recovery = root / "recovery"
+        recovery.mkdir(mode=0o700)
+        leaf = recovery / "linked.sqlite3"
+        leaf.symlink_to(self.path)
+        alias = root / "alias"
+        alias.symlink_to(recovery, target_is_directory=True)
+        public = root / "public"
+        public.mkdir()
+        public.chmod(0o777)
+        unrelated = recovery / "conflict.sqlite3"
+        unrelated.write_bytes(b"unrelated file")
+        unrelated.chmod(0o600)
+        sidecar = recovery / "orphan.sqlite3-wal"
+        sidecar.symlink_to(self.path)
+        missing = root / "missing"
+        for path in (
+            "relative.sqlite3", f"{recovery}/../backup.sqlite3", leaf,
+            alias / "backup.sqlite3", public / "backup.sqlite3",
+            missing / "backup.sqlite3", unrelated, self.path, self.path + "-wal",
+            recovery / "orphan.sqlite3",
+        ):
+            with self.subTest(path=path), self.assertRaises(jualm.JualmError):
+                jualm_discovery.ensure_v2_schema(self.conn, db_path=self.path, migration_backup_path=path)
+            self.assert_not_migrated()
+        self.assertTrue(leaf.is_symlink())
+        self.assertEqual(unrelated.read_bytes(), b"unrelated file")
+        self.assertEqual({p.name for p in recovery.iterdir()}, {leaf.name, unrelated.name, sidecar.name})
+        self.assertEqual(list(public.iterdir()), [])
+        self.assertFalse(missing.exists())
+        self.assertFalse(Path(self.path + ".pre-v21.bak").exists())
+
+    def test_explicit_backup_refuses_to_replace_concurrent_destination(self):
+        backup = Path(self.path).parent / "backup.sqlite3"
+        native_link = os.link
+
+        def create_collision(*args, **kwargs):
+            backup.write_bytes(b"another writer")
+            return native_link(*args, **kwargs)
+
+        with mock.patch.object(jualm_discovery.os, "link", side_effect=create_collision):
+            with self.assertRaisesRegex(jualm.JualmError, "sqlite_pre_migration_backup_failed"):
+                jualm_discovery.ensure_v2_schema(self.conn, db_path=self.path, migration_backup_path=backup)
+        self.assert_not_migrated()
+        self.assertEqual(backup.read_bytes(), b"another writer")
+        self.assertEqual(list(backup.parent.glob("backup.sqlite3.tmp-*")), [])
+
+    def test_compatible_explicit_backup_is_verified_without_replacement(self):
+        backup = Path(self.path).parent / "reusable.sqlite3"
+        copied = sqlite3.connect(backup)
+        try:
+            self.conn.backup(copied)
+            self.assertEqual(copied.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        finally:
+            copied.close()
+        backup.chmod(0o600)
+        expected_inode = backup.stat().st_ino
+        expected_bytes = backup.read_bytes()
+
+        jualm_discovery.ensure_v2_schema(self.conn, db_path=self.path, migration_backup_path=backup)
+
+        self.assertEqual(backup.stat().st_ino, expected_inode)
+        self.assertEqual(backup.read_bytes(), expected_bytes)
+        self.assertFalse(Path(str(backup) + "-wal").exists())
+        self.assertFalse(Path(str(backup) + "-shm").exists())
+        self.assertFalse(Path(self.path + ".pre-v21.bak").exists())
+        self.assertIsNotNone(self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='task_lifecycle'").fetchone())
+
+    def test_explicit_retry_resyncs_backup_retained_after_directory_sync_failure(self):
+        backup = Path(self.path).parent / "retry.sqlite3"
+        with mock.patch.object(executor_platform, "sync_directory", side_effect=OSError("blocked")):
+            with self.assertRaisesRegex(jualm.JualmError, "sqlite_pre_migration_backup_failed"):
+                jualm_discovery.ensure_v2_schema(self.conn, db_path=self.path, migration_backup_path=backup)
+        self.assert_not_migrated()
+        expected_inode = backup.stat().st_ino
+        expected_bytes = backup.read_bytes()
+        synced_inodes = []
+        native_fsync = os.fsync
+
+        def record_sync(fd):
+            synced_inodes.append(os.fstat(fd).st_ino)
+            native_fsync(fd)
+
+        with mock.patch.object(jualm_discovery.os, "fsync", side_effect=record_sync), \
+             mock.patch.object(executor_platform, "sync_directory", wraps=executor_platform.sync_directory) as sync_dir:
+            jualm_discovery.ensure_v2_schema(self.conn, db_path=self.path, migration_backup_path=backup)
+
+        sync_dir.assert_called_once()
+        self.assertEqual(synced_inodes[0], expected_inode)
+        self.assertEqual(backup.stat().st_ino, expected_inode)
+        self.assertEqual(backup.read_bytes(), expected_bytes)
         self.assertIsNotNone(self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='task_lifecycle'").fetchone())
 
 
