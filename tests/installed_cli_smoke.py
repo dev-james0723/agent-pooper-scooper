@@ -4,6 +4,7 @@ import hashlib
 import importlib.metadata
 from datetime import datetime, timedelta, timezone
 import os
+import shlex
 import signal
 from pathlib import Path
 import stat
@@ -282,9 +283,15 @@ class InstalledCliSmoke(unittest.TestCase):
                 self.assertNotIn(str(base), result.stdout + result.stderr)
                 return json.loads(result.stdout) if result.stdout else None
             executable = base / "ao-fixture"
-            executable.write_text("#!" + sys.executable + "\nimport json,sys\n"
-                                  "assert sys.argv[1:]==['session','get','fixture-session','--json']\n"
-                                  "print(json.dumps({'session':{'id':'fixture-session','projectId':'fixture-project','status':'working','private':'discard me'}}))\n")
+            fixture_script = base / "ao-fixture.py"
+            fixture_script.write_text(
+                "import json,sys\n"
+                "assert sys.argv[1:]==['session','get','fixture-session','--json']\n"
+                "print(json.dumps({'session':{'id':'fixture-session','projectId':'fixture-project','status':'working','private':'discard me'}}))\n"
+            )
+            executable.write_text(
+                f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -B {shlex.quote(str(fixture_script))} "$@"\n'
+            )
             executable.chmod(0o700)
             observed = run("integrations", "observe-ao", "--session-id", "fixture-session", "--project-id", "fixture-project",
                            "--executable", executable, "--public")

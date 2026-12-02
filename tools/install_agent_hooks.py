@@ -26,24 +26,18 @@ MODULE = 'agent_pooper_scooper.agent_hook'
 MAX_CONFIG = 512 * 1024
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
-PROVIDER_JUALM_EVENTS = {
-    'claude': {
-        'supported': ('SessionStart', 'PostToolUse', 'SubagentStop', 'Stop', 'SessionEnd'),
-        'wrapper_required': (),
-    },
-    'codex': {
-        'supported': ('SessionStart', 'PostToolUse', 'Stop'),
-        'wrapper_required': ('SubagentStop', 'SessionEnd'),
-    },
-    'gemini': {
-        'supported': ('SessionStart', 'AfterTool', 'AfterAgent'),
-        'wrapper_required': ('SubagentStop', 'SessionEnd'),
-    },
-    'antigravity': {
-        'supported': ('SessionStart', 'PreInvocation', 'PostToolUse', 'PostInvocation', 'Stop'),
-        'wrapper_required': ('SubagentStop', 'SessionEnd'),
-    },
-}
+# Keep installer and public registry on the same versioned event table.
+try:
+    from agent_pooper_scooper.provider_registry import (
+        PROVIDER_JUALM_EVENTS, VERSIONED_EVENT_PROFILES, event_profile, capability_preview,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "agent_pooper_scooper":
+        raise
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from agent_pooper_scooper.provider_registry import (
+        PROVIDER_JUALM_EVENTS, VERSIONED_EVENT_PROFILES, event_profile, capability_preview,
+    )
 
 
 def _unique(pairs):
@@ -92,7 +86,7 @@ def merged_settings(value, provider, python):
     return value
 
 
-def merged_jualm_settings(value, provider, python, state_dir):
+def merged_jualm_settings(value, provider, python, state_dir, provider_version=None):
     if provider not in PROVIDERS or type(value) is not dict:
         raise ValueError('supported provider and settings object required')
     if not os.path.isabs(python) or '\n' in python or '\0' in python:
@@ -107,7 +101,7 @@ def merged_jualm_settings(value, provider, python, state_dir):
     cmd = shlex.join([python, '-I', '-B', '-m', MODULE, '--provider', provider, '--state-dir', state_dir])
     timeout_val = 5000 if provider == 'gemini' else 5
 
-    for event_name in PROVIDER_JUALM_EVENTS[provider]['supported']:
+    for event_name in event_profile(provider, provider_version)['supported']:
         groups = hooks.setdefault(event_name, [])
         if type(groups) is not list:
             raise ValueError('invalid hook event group')
@@ -128,7 +122,7 @@ def merged_jualm_settings(value, provider, python, state_dir):
                 if any(type(h) is not dict for h in grp['hooks']):
                     raise ValueError('invalid existing hook handler')
                 cleaned.append(grp)
-        handler = {'type': 'command', 'command': cmd, 'timeout': timeout_val}
+        handler = {'type': 'command', 'command': cmd, 'timeout': 3 if provider == 'codex' and event_name in ('SessionEnd', 'Interrupt') else timeout_val}
         if provider == 'gemini':
             handler['name'] = 'aps-jualm-lifecycle'
         entry = {'hooks': [handler]}
@@ -218,8 +212,8 @@ def _install_antigravity_plugin(home, python, state_dir, dry_run=False):
     plugin_manifest = {
         'name': 'aps-jualm-lifecycle',
         'displayName': 'APS JUALM Lifecycle & Real-Time GC Receipts',
-        'version': '0.3.0',
-        'description': 'Non-blocking JUALM v1.0 scratch allocation, async in-flight collection, and inline real-time GC receipt injection for Antigravity.',
+        'version': '0.4.0',
+        'description': 'Non-blocking JUALM 2.0 scratch allocation, provenance capture, async in-flight collection, and inline real-time GC receipt injection for Antigravity.',
     }
     hooks_doc = {
         'aps-jualm-lifecycle': {
@@ -307,7 +301,7 @@ def _install_antigravity_plugin(home, python, state_dir, dry_run=False):
                 os.close(fd)
 
 
-def install(home, provider, python, dry_run=False, *, state_dir=None):
+def install(home, provider, python, dry_run=False, *, state_dir=None, provider_version=None):
     if (provider not in PROVIDERS and provider != 'antigravity') or type(dry_run) is not bool:
         raise ValueError('supported provider required')
     home = Path(home)
@@ -324,15 +318,14 @@ def install(home, provider, python, dry_run=False, *, state_dir=None):
         before, identity = _read(parent, filename)
         value = {} if before is None else _parse(before)
         if state_dir is not None:
-            proposed = merged_jualm_settings(value, provider, python, os.path.abspath(state_dir))
+            proposed = merged_jualm_settings(value, provider, python, os.path.abspath(state_dir), provider_version)
         else:
             proposed = merged_settings(value, provider, python)
         result = {'provider': provider, 'status': 'planned' if dry_run else 'configured',
                   'runtime_verified': False, 'trust_review_required': provider == 'codex',
                   'backup_name': None}
         if state_dir is not None:
-            result['supported_hooks'] = list(PROVIDER_JUALM_EVENTS[provider]['supported'])
-            result['wrapper_required_events'] = list(PROVIDER_JUALM_EVENTS[provider]['wrapper_required'])
+            result.update(capability_preview(provider, provider_version))
         if proposed == value:
             result['status'] = 'unchanged'
             return result
@@ -382,10 +375,11 @@ def main(argv=None):
     parser.add_argument('--python', required=True)
     parser.add_argument('--home', default=os.fspath(Path.home()))
     parser.add_argument('--state-dir', help='JUALM broker state dir to configure full JUALM lifecycle hooks')
+    parser.add_argument('--provider-version', help='Exact locally observed provider version; candidate configuration only')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args(argv)
     try:
-        result = install(args.home, args.provider, args.python, args.dry_run, state_dir=args.state_dir)
+        result = install(args.home, args.provider, args.python, args.dry_run, state_dir=args.state_dir, provider_version=args.provider_version)
     except Exception:
         print('APS hook configuration refused; inspect settings and private backups. No permission or trust override was applied.', file=sys.stderr)
         return 1

@@ -270,12 +270,16 @@ class ManagedAuthority:
                         os.close(fd)
                     conn = cls._connect(path)
                     try:
-                        conn.executescript("CREATE TABLE state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);"
+                        # Begin inside executescript so the schema and its
+                        # initial state share one durable SQLite commit.
+                        conn.executescript("BEGIN IMMEDIATE;"
+                                           "CREATE TABLE state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);"
                                            "CREATE TABLE approvals (id TEXT PRIMARY KEY, body TEXT NOT NULL);"
                                            "CREATE TABLE intents (operation TEXT, artifact TEXT, hash TEXT, body TEXT, outcome TEXT, receipt TEXT, PRIMARY KEY(operation,artifact));"
                                            "CREATE TABLE requests (id TEXT PRIMARY KEY, hash TEXT, result TEXT);"
                                            "CREATE TABLE notifications (id TEXT PRIMARY KEY, hash TEXT, body TEXT);")
                         conn.execute("INSERT INTO state VALUES(1,?)", (_json(state),))
+                        conn.commit()
                     finally:
                         conn.close()
                     _flush(control)
@@ -1221,6 +1225,91 @@ class ManagedAuthority:
         if (proof is None or proof[:3] != (grant["operation_id"], task_id, expected_revision)
                 or proof[3] is not threading.current_thread() or time.monotonic() >= proof[4]):
             raise AuthorityError("inflight_live_dispatch_permit_required")
+        return proof[4]
+
+    def cancel_undispatched_inflight(self, task_id, scope_id, operation_id, approval_id, *,
+                                    expected_revision, plan_digest, deadline=None):
+        """Cancel this live attempt's stale approval only with proof of no dispatch.
+
+        This is not incident settlement or replay authority. The original issuing
+        thread must still own its unused permit; ANY intent or uncertain state
+        refuses. Keep the approval and charged quota, durably fence the old plan,
+        and let a later ordinary cycle review a wholly new plan and operation.
+        """
+        _id(task_id); _id(scope_id); _id(approval_id); _collection_id(operation_id)
+        if (type(expected_revision) is not int or expected_revision < 0
+                or not isinstance(plan_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", plan_digest)):
+            raise AuthorityError("invalid_inflight_cancellation_binding")
+        binding = {"task_id": task_id, "scope_id": scope_id, "operation_id": operation_id,
+                   "approval_id": approval_id, "revision": expected_revision,
+                   "plan_digest": plan_digest}
+        # Public cache domains are owner:<request_id> and producer:<request_id>.
+        # This separate domain cannot alias a caller-chosen public request ID.
+        cache_key = "inflight-cancel:" + operation_id
+        payload_hash = _hash(binding)
+        with self._locked(deadline) as (conn, state, root, limit):
+            self._gate(state)
+            policy = self._pending_inflight_policy(state, task_id, scope_id, operation_id)
+            self._reviewed_scope(state, task_id, scope_id)
+            row = conn.execute("SELECT body FROM approvals WHERE id=?", (approval_id,)).fetchone()
+            if row is None:
+                raise AuthorityError("inflight_cancellation_grant_missing")
+            grant = _strict_json(row[0])
+            if (any(grant.get(key) != value for key, value in binding.items())
+                    or grant.get("store_id") != state["store_id"]
+                    or grant.get("producer_generation") != policy["producer_generation"]
+                    or type(grant.get("artifact_ids")) is not list
+                    or len(grant["artifact_ids"]) != 1
+                    or type(state["revision"]) is not int
+                    or state["revision"] <= expected_revision):
+                raise AuthorityError("inflight_cancellation_grant_mismatch")
+            issued, expiry = grant.get("monotonic_issued"), grant.get("monotonic_expires")
+            cissued, cexpiry = grant.get("continuous_issued"), grant.get("continuous_expires")
+            if (grant.get("boot_id") != _boot_identity()
+                    or type(issued) not in (int, float) or type(expiry) not in (int, float)
+                    or not issued <= time.monotonic() < expiry
+                    or type(cissued) not in (int, float) or type(cexpiry) not in (int, float)
+                    or not cissued <= _continuous_time() < cexpiry
+                    or _now() >= _seconds(grant["expires_at"])):
+                raise AuthorityError("inflight_cancellation_grant_expired")
+            if any(p["task_id"] == task_id and p.get("pending_operation_id")
+                   and p["scope_id"] != scope_id
+                   for p in state.get("inflight_policies", {}).values()):
+                raise AuthorityError("inflight_cancellation_other_operation_pending")
+            if conn.execute("SELECT 1 FROM intents WHERE operation=? LIMIT 1", (operation_id,)).fetchone():
+                raise AuthorityError("inflight_cancellation_has_intent")
+            artifact_id = grant["artifact_ids"][0]
+            item = self._item(state, artifact_id)
+            if (item["task_id"] != task_id or item["origin_store_id"] != state["store_id"]
+                    or item["origin_generation"] != policy["producer_generation"]
+                    or item["class"] != policy["artifact_class"] or not item["disposable"]
+                    or not item.get("inflight_sealed_at")
+                    or any(c["artifact_id"] == artifact_id for c in state["claims"].values())):
+                raise AuthorityError("inflight_cancellation_artifact_unverified")
+            observed = os.stat(item["name"], dir_fd=root, follow_symlinks=False)
+            if (not stat.S_ISREG(observed.st_mode) or stat.S_IMODE(observed.st_mode) != 0o600
+                    or observed.st_nlink != 1 or observed.st_dev != state["root"]["dev"]
+                    or observed.st_uid != os.getuid()
+                    or _identity(observed) != {key: item[key] for key in IDENTITY_FIELDS}):
+                raise AuthorityError("inflight_cancellation_artifact_changed")
+            if self._owner_replay(conn, cache_key, payload_hash) is not None:
+                raise AuthorityError("inflight_cancellation_already_recorded")
+            # Consume the exact issuing process/thread's single-use proof before
+            # persistence. A failed commit NEVER restores an old dispatch permit.
+            permit_deadline = self._consume_auto_permit(grant, task_id, expected_revision)
+            policy["pending_operation_id"] = None
+            state["revision"] += 1
+            result = {"status": "CANCELLED_UNDISPATCHED", **binding,
+                      "store_id": state["store_id"], "artifact_id": artifact_id,
+                      "cancelled_at_revision": state["revision"],
+                      "removed_objects": 0, "removed_bytes": 0, "quota_refunded": False}
+            self._commit(conn, state,
+                         [("INSERT INTO requests VALUES(?,?,?)", (cache_key, payload_hash, _json(result)))],
+                         deadline=min(limit, permit_deadline, expiry, policy["monotonic_expires"]))
+            # A commit-response failure is not success to this caller. The durable
+            # record may exist, but the collector still follows its review block.
+            return result
 
     def confirm_inflight_operation(self, task_id, scope_id, operation_id):
         """ACK a verified unlink; never extend an expired/revoked policy."""

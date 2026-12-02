@@ -1,7 +1,7 @@
-"""Advisory SessionStart guidance AND non-blocking JUALM v1.0 lifecycle hook adapter.
+"""Advisory SessionStart guidance AND JUALM 2.0 lifecycle hook adapter.
 
 When invoked without ``--state-dir``, preserves exact legacy advisory behavior.
-When invoked with ``--state-dir``, allocates bounded managed scratch on SessionStart,
+When invoked with ``--state-dir``, attempts bounded scratch allocation on SessionStart,
 enqueues lifecycle events asynchronously (<25ms, zero deletion inside blocking hook),
 spawns a detached queue drain, and delivers deduplicated same-thread GC receipts.
 """
@@ -31,11 +31,53 @@ When enabled and the diagnostic fits a noninteractive 16 MiB/3600-second batch, 
 Use literal argv, not a new shell wrapper. Do not wrap an entire agent, interactive command, primary deliverable, backup, export, model download or important output. Child-created source/build files are not captured or cleaned. APS retains failed/incomplete runs and supports hold/disable; successful disposable captured output becomes eligible after its recorded retention. Never relabel old or unknown native files as disposable. Respect all existing command approvals and sandbox boundaries. If enrollment fails, inspect whether the command started before any retry; never rerun an ambiguous command automatically. Startup guidance is not proof that a task is enrolled or any bytes were removed. Report only confirmed receipts; reclaimed SSD capacity remains unknown.'''
 
 JUALM_GUIDE_TEMPLATE = (
-    "JUALM v1.0 active artifact lifecycle is enabled for enrolled managed scratch. "
-    "Allocated bounded scratch ready (external SSD preferred when mounted); browser downloads/captures isolated from Downloads. "
-    "Register disposable scratch/derived files via '$HOME/.local/bin/aps jualm event --state-dir \"$HOME/.local/share/agent-pooper-scooper/jualm\"', "
+    "JUALM 2.0 artifact lifecycle and storage intelligence integration is configured. "
+    "Use only confirmed allocated scratch and browser directories (external SSD preferred when available); "
+    "honor runtime and root pauses. Startup guidance is not proof of allocation or cleanup. "
+    "Avoid redundant files, reuse canonical deliverables, write disposable outputs into allocated scratch/disposable or register via "
+    "'$HOME/.local/bin/aps jualm event --state-dir \"$HOME/.local/share/agent-pooper-scooper/jualm\"', "
     "seal after write closes, verify checkpoints, and relay any emitted '🧹 GC Receipt' in this originating chat without inventing counts."
 )
+
+
+_WRITE_TOOL_NAMES = frozenset(
+    {
+        "write",
+        "edit",
+        "multiedit",
+        "notebookedit",
+        "write_file",
+        "edit_file",
+        "create_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "apply_patch",
+    }
+)
+
+
+def _extract_written_paths(value: dict) -> list[str]:
+    """Extract candidate local file paths strictly from write-tool input payloads."""
+    tool_name = str(value.get("tool_name") or value.get("toolName") or value.get("tool") or "").strip().lower()
+    if tool_name and tool_name not in _WRITE_TOOL_NAMES:
+        return []
+    found: list[str] = []
+    containers: list[dict] = []
+    for key in ("tool_input", "toolInput", "input"):
+        sub = value.get(key)
+        if isinstance(sub, dict):
+            containers.append(sub)
+    if not containers and tool_name in _WRITE_TOOL_NAMES:
+        containers.append(value)
+    for obj in containers:
+        for k in ("file_path", "filePath", "TargetFile", "target_file", "path", "Path", "output_path"):
+            v = obj.get(k)
+            if isinstance(v, str) and v.startswith("/") and "\x00" not in v and len(v) <= 2048:
+                norm = os.path.normpath(v)
+                if norm not in found:
+                    found.append(norm)
+    return found[:16]
 
 
 def response(value, provider):
@@ -54,7 +96,7 @@ def response(value, provider):
 
 
 def _safe_session_id(raw_value: object, provider: str) -> str:
-    if isinstance(raw_value, str) and SAFE_SESSION_RE.fullmatch(raw_value):
+    if isinstance(raw_value, str) and len(raw_value) <= 123 and SAFE_SESSION_RE.fullmatch(raw_value):
         return raw_value
     if isinstance(raw_value, str) and raw_value:
         return f"{provider}-" + hashlib.sha256(raw_value.encode("utf-8")).hexdigest()[:20]
@@ -64,7 +106,7 @@ def _safe_session_id(raw_value: object, provider: str) -> str:
 def _spawn_detached_drain(state_dir: str) -> None:
     try:
         subprocess.Popen(
-            [sys.executable, "-I", "-B", "-m", "agent_pooper_scooper", "jualm", "drain-queue", "--state-dir", state_dir],
+            [sys.executable, "-I", "-B", "-m", "agent_pooper_scooper", "jualm", "drain-queue", f"--state-dir={state_dir}"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -103,8 +145,18 @@ def handle_hook_event(
     )
     session_id = _safe_session_id(raw_sid, provider)
     is_anonymous = session_id.endswith("-anon")
-    task_id = f"task-{session_id}"
+    raw_task_id = value.get("task_id") or value.get("taskId")
+    explicit_task_id = raw_task_id.strip() if isinstance(raw_task_id, str) and raw_task_id.strip() else None
+    task_id = explicit_task_id or f"task-{session_id}"
+    task_id_inferred = explicit_task_id is None
     producer_id = f"{provider}-agent"
+    raw_agent = value.get("agent_id") or value.get("agentId")
+    if isinstance(raw_agent, str) and raw_agent and len(raw_agent) <= 512:
+        producer_id = provider + "-sub-" + hashlib.sha256(
+            (session_id + "\0" + raw_agent).encode("utf-8")
+        ).hexdigest()[:32]
+    elif event_name in ("SubagentStart", "SubagentStop"):
+        return {}  # No fabricated subagent identity.
 
     broker = (
         jualm.JualmBroker(state_dir)
@@ -141,6 +193,7 @@ def handle_hook_event(
                     session_id=session_id,
                     producer_id=producer_id,
                     provider=provider,
+                    allow_inferred_task_id=task_id_inferred,
                 )
                 broker.prepare_browser_context(session_id)
                 if source == "resume":
@@ -149,6 +202,7 @@ def handle_hook_event(
                             "kind": "resume",
                             "session_id": session_id,
                             "task_id": task_id,
+                            "task_id_inferred": task_id_inferred,
                             "producer_id": producer_id,
                             "provider": provider,
                             "event_id": "hk_res_" + uuid.uuid4().hex[:16],
@@ -173,10 +227,20 @@ def handle_hook_event(
             return {}
         return _antigravity_inject_steps(_drain_pending_outbox(), include_guide=False)
 
+    if provider == "antigravity" and event_name == "Stop" and (
+        value.get("fullyIdle") is not True or value.get("terminationReason") in ("ERROR", "USER_CANCELED")
+    ):
+        # An execution-loop stop may leave live background commands.
+        return {"decision": "allow"}
+
     mapped_kind = {
         "PostToolUse": "post_tool",
         "AfterTool": "post_tool",
+        "SubagentStart": "subagent_start",
         "SubagentStop": "subagent_stop",
+        "Interrupt": "interrupt",
+        "StopFailure": "interrupt",
+        "PostToolUseFailure": "interrupt",
         "Stop": "stop",
         "AfterAgent": "stop",
         "SessionEnd": "session_end",
@@ -192,17 +256,20 @@ def handle_hook_event(
 
     # Antigravity PostToolUse/Stop expect {} / {"decision":"allow"} and push receipts via Pre/PostInvocation;
     # SessionEnd runs post-termination where stdout is not rendered in-thread.
-    can_render_inline = mapped_kind != "session_end" and provider != "antigravity"
+    can_render_inline = mapped_kind not in ("session_end", "interrupt", "subagent_start") and provider != "antigravity"
     outbox_msgs = _drain_pending_outbox() if can_render_inline else []
 
+    written_paths = _extract_written_paths(value) if mapped_kind == "post_tool" else []
     broker.enqueue_hook_event(
         {
             "kind": mapped_kind,
             "session_id": session_id,
             "task_id": task_id,
+            "task_id_inferred": task_id_inferred,
             "producer_id": producer_id,
             "provider": provider,
             "event_id": f"hk_{mapped_kind}_" + uuid.uuid4().hex[:16],
+            "written_paths": written_paths,
         }
     )
     if spawn_background:
@@ -247,10 +314,24 @@ def run_wrapped_command(
         JUALM_BROWSER_DOWNLOADS_DIR=bctx["downloads_dir"],
         JUALM_BROWSER_PROFILE_DIR=bctx["profile_dir"],
     )
-    proc = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, timeout=timeout, check=False)
+    try:
+        proc = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, timeout=timeout, check=False)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError):
+        broker.enqueue_hook_event(
+            {
+                "kind": "interrupt",
+                "session_id": session_id,
+                "task_id": task_id,
+                "producer_id": producer_id,
+                "provider": provider,
+                "event_id": "wrap_interrupt_" + uuid.uuid4().hex[:16],
+            }
+        )
+        broker.drain_event_queue()
+        raise
     broker.enqueue_hook_event(
         {
-            "kind": "session_end",
+            "kind": "session_end" if proc.returncode == 0 else "interrupt",
             "session_id": session_id,
             "task_id": task_id,
             "producer_id": producer_id,

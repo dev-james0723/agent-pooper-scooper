@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import io
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,28 @@ class LocalCiPolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "dirty_worktree_refused_for_local_ci"):
                 with mock.patch("subprocess.check_output", side_effect=["0" * 40 + "\n", "?? dirty.txt\n"]):
                     local_ci.run_local_ci(root)
+
+    def test_unit_deadline_is_bounded_before_any_repository_effect(self):
+        for timeout in (None, True, 899, 3601, 1800.0):
+            with self.subTest(timeout=timeout):
+                with mock.patch("subprocess.check_output") as command:
+                    with self.assertRaisesRegex(ValueError, "unit_timeout_seconds"):
+                        local_ci.run_local_ci(REPO_ROOT, unit_timeout_seconds=timeout)
+                    command.assert_not_called()
+
+    def test_timeout_remains_failure_and_preserves_partial_diagnostics(self):
+        failure = subprocess.TimeoutExpired(
+            ["test-worker"], 900, output=b"partial stdout",
+            stderr=b"partial safety-test stderr")
+        captured = io.StringIO()
+        with mock.patch("subprocess.run", side_effect=failure):
+            with mock.patch("sys.stderr", captured):
+                with self.assertRaisesRegex(RuntimeError, "step_timed_out:unit_suite:limit_900"):
+                    local_ci._run_step("unit_suite", ["test-worker"], cwd=REPO_ROOT, timeout=900)
+        diagnostic = captured.getvalue()
+        self.assertIn("[LOCAL-CI TIMEOUT]", diagnostic)
+        self.assertIn("partial stdout", diagnostic)
+        self.assertIn("partial safety-test stderr", diagnostic)
 
     def test_offline_sdist_to_wheel_places_single_wheel_in_dist_dir(self):
         builder_py = local_ci._find_wheel_builder_python(sys.executable)
