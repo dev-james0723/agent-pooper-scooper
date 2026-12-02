@@ -643,70 +643,247 @@ class StorageTargetController:
         }
 
     def optimize_media_evidence(
-        self,
-        media_path: str,
-        *,
-        manifest_path: str,
-        coverage_map: dict,
-        output_dir: str,
-        min_headroom_bytes: int = 16 * 1024 * 1024,
+        self, media_path: str, *, manifest_path: str, coverage_map: dict,
+        output_dir: str, min_headroom_bytes: int = 16 * 1024 * 1024,
         dry_run: bool = False,
     ) -> dict:
-        """Compress disposable UI/test media strictly with verified manifest, coverage, lossless roundtrip SHA-256."""
-        import gzip as _gzip
-        import hashlib as _hashlib
-        import stat as _stat
-        norm = os.path.normpath(os.path.abspath(media_path))
-        denied, deny_reason = jualm_intelligence.hard_deny_check(norm)
-        if denied:
-            return {"path": norm, "status": "KEEP_HARD_DENY", "reason": deny_reason, "action_mode": "NONE", "actual_outcome": "RETAINED"}
-        if not manifest_path or not os.path.isfile(manifest_path):
-            return {"path": norm, "status": "KEEP_MISSING_MANIFEST", "action_mode": "NONE", "actual_outcome": "RETAINED"}
-        if not isinstance(coverage_map, dict) or not coverage_map:
-            return {"path": norm, "status": "KEEP_MISSING_COVERAGE_MAP", "action_mode": "NONE", "actual_outcome": "RETAINED"}
-        if dry_run:
-            return {"path": norm, "status": "DRY_RUN_ELIGIBLE", "action_mode": "NONE", "actual_outcome": "CANDIDATE_ONLY"}
+        """Losslessly compress a proven disposable L1 artifact, preserving evidence.
 
-        pfd, leaf = disk._open_parent(norm)
+        The compressed output is created exclusively and round-trip verified.
+        Source deletion uses the broker fence, a durable intent and one receipt;
+        caller-provided manifests alone never establish deletion authority.
+        """
+        import fcntl
+        import gzip
+        import hashlib
+        import stat
+        from . import executor_platform
+
+        norm = os.path.normpath(os.path.abspath(media_path))
+        out_dir = os.path.normpath(os.path.abspath(output_dir))
+        out_name = os.path.basename(norm) + ".gz"
+        out_path = os.path.join(out_dir, out_name)
+        deadline = time.monotonic() + 10.0
+
+        def keep(status: str, reason: str = "") -> dict:
+            return {"path": norm, "status": status, "reason": reason,
+                    "action_mode": "NONE", "actual_outcome": "RETAINED",
+                    "logical_bytes_removed": 0, "allocated_bytes_removed": 0,
+                    "trash_moved": False}
+
+        denied, reason = jualm_intelligence.hard_deny_check(norm)
+        if denied:
+            return keep("KEEP_HARD_DENY", reason)
+        if not manifest_path or not os.path.isfile(manifest_path):
+            return keep("KEEP_MISSING_MANIFEST")
+        if not isinstance(coverage_map, dict) or not coverage_map:
+            return keep("KEEP_MISSING_COVERAGE_MAP")
         try:
-            st = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
-            if not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
-                return {"path": norm, "status": "KEEP_INVALID_SOURCE", "action_mode": "NONE", "actual_outcome": "RETAINED"}
-            src_sha, _ = jualm_intelligence.compute_full_sha256(norm)
-            out_dir_norm = os.path.normpath(os.path.abspath(output_dir))
-            os.makedirs(out_dir_norm, mode=0o700, exist_ok=True)
-            vfs = os.statvfs(out_dir_norm)
-            if int(vfs.f_bavail * vfs.f_frsize) < int(st.st_size) + max(0, int(min_headroom_bytes)):
-                return {"path": norm, "status": "KEEP_INSUFFICIENT_SPACE", "action_mode": "NONE", "actual_outcome": "RETAINED"}
-            raw_bytes = Path(norm).read_bytes()
-            out_path = os.path.join(out_dir_norm, os.path.basename(norm) + ".gz")
-            with _gzip.open(out_path, "wb", compresslevel=6) as gz:
-                gz.write(raw_bytes)
-            with _gzip.open(out_path, "rb") as gz:
-                roundtrip = gz.read()
-            rt_sha = _hashlib.sha256(roundtrip).hexdigest()
-            if rt_sha != src_sha or len(roundtrip) != len(raw_bytes):
+            coverage_digest = hashlib.sha256(_json_dumps(coverage_map).encode()).hexdigest()
+            manifest_sha, manifest_st = jualm_intelligence.compute_full_sha256(manifest_path)
+        except (OSError, jualm.JualmError, TypeError, ValueError):
+            return keep("KEEP_INVALID_MANIFEST_OR_COVERAGE")
+        with self.broker._tx() as conn:
+            prior = conn.execute(
+                "SELECT r.body_json FROM receipts r JOIN ops o ON o.op_id=r.op_id "
+                "JOIN artifacts a ON a.artifact_id=o.artifact_id JOIN roots t ON t.root_id=a.root_id "
+                "WHERE t.path || '/' || a.relative_path=? AND r.trigger_name='media_lossless' "
+                "AND o.state='completed' ORDER BY r.created_at DESC LIMIT 1", (norm,),
+            ).fetchone()
+            if prior:
+                body = json.loads(prior["body_json"])
+                if body.get("compressed_path") == out_path and not os.path.lexists(norm):
+                    try:
+                        stored_sha, _ = jualm_intelligence.compute_full_sha256(out_path)
+                    except (OSError, jualm.JualmError):
+                        stored_sha = None
+                    if not stored_sha or stored_sha != body.get("compressed_sha256"):
+                        return {**keep("KEEP_PRIOR_OUTPUT_UNVERIFIABLE"), "receipt_id": body["receipt_id"], "idempotent_replay": True}
+                    return {**body, "status": "ALREADY_COLLECTED_MEDIA_LOSSLESS",
+                            "action_mode": "NONE", "actual_outcome": "NO_NEW_EFFECT",
+                            "logical_bytes_removed": 0, "allocated_bytes_removed": 0,
+                            "net_bytes_saved": 0, "idempotent_replay": True}
+            art, reason = jualm_intelligence.verified_managed_disposable_proof(self.broker, conn, norm)
+            if art is None:
+                return keep("KEEP_MANAGED_DISPOSABLE_PROOF_REQUIRED", reason)
+            policy_denial = self.broker._v2_collection_denial(conn, norm, logical_bytes=int(art["logical_bytes"]))
+            if policy_denial:
+                return keep("KEEP_POLICY_DENIED", policy_denial)
+            policy = conn.execute("SELECT policy_rev FROM category_policies WHERE category='managed_scratch'").fetchone()
+            policy_rev = int(policy["policy_rev"])
+        if int(art["size"]) > 128 * 1024 * 1024:
+            return keep("KEEP_MEDIA_COMPRESSION_BUDGET_EXCEEDED")
+        if os.path.lexists(out_path):
+            return keep("KEEP_OUTPUT_EXISTS")
+        if dry_run:
+            return {**keep("DRY_RUN_ELIGIBLE"), "actual_outcome": "CANDIDATE_ONLY"}
+
+        pfd = sfd = ofd = cfd = None
+        compressed_st = None
+        preserve_output = False
+        try:
+            # Require an existing owner-controlled destination; never create a
+            # nested path through unchecked parents or replace an existing file.
+            ofd, ost = jualm._open_root_nofollow(out_dir)
+            if ost.st_uid != os.getuid() or stat.S_IMODE(ost.st_mode) & 0o022:
+                return keep("KEEP_INVALID_OUTPUT_DIRECTORY")
+            vfs = os.fstatvfs(ofd)
+            if vfs.f_bavail * vfs.f_frsize < int(art["size"]) + max(0, int(min_headroom_bytes)):
+                return keep("KEEP_INSUFFICIENT_SPACE")
+            pfd, leaf = disk._open_parent(norm)
+            sfd = os.open(leaf, jualm._FILE_FLAGS, dir_fd=pfd)
+            fcntl.flock(sfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            source_st = os.fstat(sfd)
+            source_identity = (source_st.st_dev, source_st.st_ino, source_st.st_size, source_st.st_mtime_ns, source_st.st_ctime_ns)
+            if source_identity != (art["dev"], art["inode"], art["size"], art["mtime_ns"], art["ctime_ns"]) or source_st.st_nlink != 1:
+                return keep("KEEP_SOURCE_IDENTITY_CHANGED")
+            cfd = os.open(out_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=ofd)
+            compressed_st = os.fstat(cfd)
+            source_digest = hashlib.sha256()
+            total = 0
+            with os.fdopen(os.dup(cfd), "wb") as raw_out:
+                with gzip.GzipFile(filename="", fileobj=raw_out, mode="wb", compresslevel=6, mtime=0) as gz:
+                    while True:
+                        chunk = os.read(sfd, 262144)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > int(art["size"]) or time.monotonic() > deadline:
+                            return keep("KEEP_MEDIA_COMPRESSION_BUDGET_EXCEEDED")
+                        source_digest.update(chunk)
+                        gz.write(chunk)
+                raw_out.flush()
+                os.fsync(raw_out.fileno())
+            if total != int(art["size"]) or source_digest.hexdigest() != art["sha256"]:
+                return keep("KEEP_SOURCE_CONTENT_CHANGED")
+            os.lseek(cfd, 0, os.SEEK_SET)
+            roundtrip_digest = hashlib.sha256()
+            roundtrip_size = 0
+            with os.fdopen(os.dup(cfd), "rb") as raw_in:
+                with gzip.GzipFile(fileobj=raw_in, mode="rb") as gz:
+                    while True:
+                        chunk = gz.read(262144)
+                        if not chunk:
+                            break
+                        roundtrip_size += len(chunk)
+                        if roundtrip_size > int(art["size"]) or time.monotonic() > deadline:
+                            return keep("KEEP_MEDIA_COMPRESSION_BUDGET_EXCEEDED")
+                        roundtrip_digest.update(chunk)
+            if roundtrip_digest.hexdigest() != art["sha256"] or roundtrip_size != int(art["size"]):
+                return keep("KEEP_LOSSLESS_ROUNDTRIP_MISMATCH")
+            compressed_st = os.fstat(cfd)
+            if compressed_st.st_size >= int(art["size"]):
+                return keep("KEEP_NO_COMPRESSION_SAVINGS")
+            compressed_sha, _ = jualm._sha256_fd(cfd)
+            executor_platform.sync_directory(ofd)
+            with self.broker._tx() as conn:
+                current, reason = jualm_intelligence.verified_managed_disposable_proof(self.broker, conn, norm)
+                denial = self.broker._v2_collection_denial(
+                    conn, norm, expected_policy_rev=policy_rev, logical_bytes=int(art["logical_bytes"]),
+                )
+                if current is None or current["artifact_id"] != art["artifact_id"] or current["version"] != art["version"]:
+                    return keep("KEEP_SOURCE_PROOF_CHANGED", reason)
+                if denial:
+                    return keep("KEEP_POLICY_DENIED", denial)
+                op_id = "op_media_" + uuid.uuid4().hex
+                receipt_id = "rcpt_" + op_id[3:]
+                proof = _json_dumps({"path": norm, "source_sha256": art["sha256"], "compressed_path": out_path,
+                                     "compressed_sha256": compressed_sha, "manifest_sha256": manifest_sha,
+                                     "coverage_digest": coverage_digest})
+                reserved = conn.execute(
+                    "UPDATE artifacts SET state='RESERVED', version=version+1, updated_at=? "
+                    "WHERE artifact_id=? AND version=? AND generation=? AND state IN ('SEALED','ELIGIBLE','WAITING_REFS')",
+                    (_utc_now(), art["artifact_id"], art["version"], art["generation"]),
+                )
+                if reserved.rowcount != 1:
+                    return keep("KEEP_SOURCE_RESERVATION_CONFLICT")
+                conn.execute("INSERT INTO ops VALUES(?,?,?,?,?,?,?,'intent',?,NULL)",
+                             (op_id, art["artifact_id"], "media_lossless", art["version"] + 1, art["generation"], proof, "", _utc_now()))
+                conn.commit()
+                conn.execute("BEGIN IMMEDIATE")
+                body = keep("KEEP_FINAL_FENCE_CHANGED")
+                effect_started = False
                 try:
-                    os.unlink(out_path)
+                    denial = self.broker._v2_collection_denial(conn, norm, expected_policy_rev=policy_rev, logical_bytes=int(art["logical_bytes"]))
+                    latest = conn.execute("SELECT * FROM artifacts WHERE artifact_id=?", (art["artifact_id"],)).fetchone()
+                    session = conn.execute("SELECT * FROM sessions WHERE session_id=?", (art["session_id"],)).fetchone()
+                    root = conn.execute("SELECT * FROM roots WHERE root_id=?", (art["root_id"],)).fetchone()
+                    root_ok = False
+                    if root is not None and not root["paused"] and not root["ac_owned"] and root["canary_verified"]:
+                        rfd, rst = jualm._open_root_nofollow(root["path"])
+                        try:
+                            root_ok = (rst.st_dev, rst.st_ino, rst.st_uid) == (root["dev"], root["ino"], root["owner_uid"])
+                            mount = executor_platform.observe(rfd, root["path"])
+                            root_ok = root_ok and f"{mount['fstype']}:{mount['mount_id']}" == root["volume_id"]
+                        finally:
+                            os.close(rfd)
+                    final_ofd, final_ost = jualm._open_root_nofollow(out_dir)
+                    os.close(final_ofd)
+                    output_dir_ok = (final_ost.st_dev, final_ost.st_ino, final_ost.st_uid) == (ost.st_dev, ost.st_ino, ost.st_uid)
+                    output_dir_ok = output_dir_ok and not stat.S_IMODE(final_ost.st_mode) & 0o022
+                    named_source = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
+                    named_output = os.stat(out_name, dir_fd=ofd, follow_symlinks=False)
+                    src_identity = (named_source.st_dev, named_source.st_ino, named_source.st_size, named_source.st_mtime_ns, named_source.st_ctime_ns)
+                    output_identity = (named_output.st_dev, named_output.st_ino, named_output.st_size, named_output.st_mtime_ns, named_output.st_ctime_ns)
+                    expected_output = (compressed_st.st_dev, compressed_st.st_ino, compressed_st.st_size, compressed_st.st_mtime_ns, compressed_st.st_ctime_ns)
+                    final_manifest_sha, final_manifest_st = jualm_intelligence.compute_full_sha256(manifest_path)
+                    native_source_open = self.enrollment._is_path_open_by_process(norm, own_fd=sfd)
+                    if (denial or not root_ok or not output_dir_ok or latest is None or latest["state"] != "RESERVED" or latest["version"] != art["version"] + 1
+                            or latest["generation"] != art["generation"] or latest["pinned"]
+                            or session is None or session["generation"] != art["generation"] or session["status"] not in ("active", "ended")
+                            or self.broker._has_open_claims(conn, art["artifact_id"]) or native_source_open
+                            or src_identity != source_identity or named_source.st_nlink != 1
+                            or output_identity != expected_output or named_output.st_nlink != 1
+                            or jualm._sha256_fd(sfd)[0] != art["sha256"] or jualm._sha256_fd(cfd)[0] != compressed_sha
+                            or final_manifest_sha != manifest_sha
+                            or (final_manifest_st.st_dev, final_manifest_st.st_ino) != (manifest_st.st_dev, manifest_st.st_ino)):
+                        body = keep("KEEP_FINAL_FENCE_CHANGED", denial or ("native_reader_or_inspection_unverifiable" if native_source_open else "source_output_manifest_or_claim_changed"))
+                        conn.execute("UPDATE ops SET state='reconciled', finished_at=? WHERE op_id=?", (_utc_now(), op_id))
+                        conn.execute("UPDATE artifacts SET state='SEALED', keep_reason=?, version=version+1, updated_at=? WHERE artifact_id=?",
+                                     (body["reason"], _utc_now(), art["artifact_id"]))
+                    else:
+                        effect_started = True
+                        preserve_output = True
+                        jualm._perform_unlink(pfd, leaf)
+                        executor_platform.sync_directory(pfd)
+                        conn.execute("UPDATE ops SET state='completed', finished_at=? WHERE op_id=?", (_utc_now(), op_id))
+                        conn.execute("UPDATE artifacts SET state='VERIFIED_REMOVED', keep_reason='', version=version+1, updated_at=? WHERE artifact_id=?",
+                                     (_utc_now(), art["artifact_id"]))
+                        body = {"path": norm, "compressed_path": out_path, "manifest_path": manifest_path,
+                                "status": "COLLECTED_MEDIA_LOSSLESS", "action_mode": "PERMANENT_DELETE",
+                                "actual_outcome": "PERMANENTLY_DELETED", "trash_moved": False,
+                                "roundtrip_sha256": art["sha256"], "compressed_sha256": compressed_sha,
+                                "logical_bytes_removed": int(art["logical_bytes"]), "allocated_bytes_removed": int(art["allocated_bytes"]),
+                                "compressed_bytes": compressed_st.st_size, "output_allocated_bytes": compressed_st.st_blocks * 512,
+                                "net_bytes_saved": int(art["size"]) - compressed_st.st_size,
+                                "causal_reclaim_bytes": None, "accounting_in_artifacts": True}
+                except (OSError, jualm.JualmError, executor_platform.PlatformUnavailable) as exc:
+                    body = keep("MEDIA_EFFECT_UNVERIFIED" if effect_started else "KEEP_FINAL_FENCE_UNVERIFIABLE", type(exc).__name__)
+                    if effect_started:
+                        body.update(action_mode="PERMANENT_DELETE", actual_outcome="UNKNOWN_EFFECT")
+                    conn.execute("UPDATE ops SET state=?, finished_at=? WHERE op_id=?", ("unknown" if effect_started else "reconciled", _utc_now(), op_id))
+                    conn.execute("UPDATE artifacts SET state=?, keep_reason=?, version=version+1, updated_at=? WHERE artifact_id=?",
+                                 ("REVIEW" if effect_started else "SEALED", body["status"], _utc_now(), art["artifact_id"]))
+                body.update(schema="jualm.cleanup-receipt.v1", receipt_id=receipt_id, operation_id=op_id, policy_rev=policy_rev)
+                conn.execute("INSERT INTO receipts VALUES(?,?,?,?,?,?,?,?,?)",
+                             (receipt_id, op_id, art["task_id"], art["session_id"], "media-optimizer", "aps", "media_lossless", _json_dumps(body), _utc_now()))
+                return body
+        except FileExistsError:
+            return keep("KEEP_OUTPUT_EXISTS")
+        except (OSError, jualm.JualmError, executor_platform.PlatformUnavailable) as exc:
+            return keep("KEEP_MEDIA_SOURCE_OR_OUTPUT_UNVERIFIABLE", getattr(exc, "code", type(exc).__name__))
+        finally:
+            if cfd is not None and not preserve_output and compressed_st is not None and ofd is not None:
+                try:
+                    named = os.stat(out_name, dir_fd=ofd, follow_symlinks=False)
+                    if (named.st_dev, named.st_ino) == (compressed_st.st_dev, compressed_st.st_ino):
+                        os.unlink(out_name, dir_fd=ofd)
+                        executor_platform.sync_directory(ofd)
                 except OSError:
                     pass
-                return {"path": norm, "status": "KEEP_LOSSLESS_ROUNDTRIP_MISMATCH", "action_mode": "NONE", "actual_outcome": "RETAINED"}
-            os.unlink(leaf, dir_fd=pfd)
-            comp_bytes = int(os.lstat(out_path).st_size)
-            return {
-                "path": norm,
-                "compressed_path": out_path,
-                "manifest_path": manifest_path,
-                "status": "COLLECTED_MEDIA_LOSSLESS",
-                "action_mode": "PERMANENT_DELETE",
-                "actual_outcome": "PERMANENTLY_DELETED",
-                "roundtrip_sha256": rt_sha,
-                "logical_bytes_removed": int(st.st_size),
-                "compressed_bytes": comp_bytes,
-                "net_bytes_saved": int(st.st_size) - comp_bytes,
-            }
-        finally:
-            os.close(pfd)
+            for fd in (cfd, sfd, pfd, ofd):
+                if fd is not None:
+                    os.close(fd)
 
     # ------------------------------------------------------------------
     # Volume Evaluation & Priority Ranking (Section 7, AT26)
@@ -817,13 +994,41 @@ class StorageTargetController:
                 "SELECT COALESCE(SUM(logical_bytes),0) AS qb FROM artifacts WHERE state='QUARANTINED'"
             ).fetchone()
             enr_col = conn.execute(
-                "SELECT COALESCE(SUM(logical_bytes),0) AS lb, COALESCE(SUM(allocated_bytes),0) AS ab FROM enrollment_records WHERE state='COLLECTED'"
+                "SELECT COALESCE(SUM(e.logical_bytes),0) AS lb, COALESCE(SUM(e.allocated_bytes),0) AS ab "
+                "FROM enrollment_records e WHERE e.state='COLLECTED' AND NOT EXISTS ("
+                "SELECT 1 FROM artifacts a JOIN roots r ON r.root_id=a.root_id "
+                "WHERE a.state='VERIFIED_REMOVED' AND e.target_path=r.path || '/' || a.relative_path)"
             ).fetchone()
+
+            # Native receipts persist independently of controller run summaries.
+            # L1/cache and enrolled receipts already represented in artifact state
+            # must not be added again. Deduplicate by durable operation identity.
+            native_logical = native_allocated = 0
+            seen_ops: set[str] = set()
+            for receipt in conn.execute(
+                "SELECT op_id, body_json FROM receipts WHERE trigger_name IN ('worktree_retirement','build_cache_cleanup') ORDER BY created_at, receipt_id"
+            ):
+                try:
+                    body = json.loads(receipt["body_json"])
+                    if receipt["op_id"] in seen_ops or body.get("accounting_in_artifacts"):
+                        continue
+                    if body.get("actual_outcome") not in ("PERMANENTLY_DELETED", "RECOVERY_COPY_THEN_DELETED"):
+                        continue
+                    removed = body.get("verified_removed", {})
+                    lb = int(body.get("logical_bytes_removed", removed.get("logical_bytes", 0)))
+                    ab = int(body.get("allocated_bytes_removed", removed.get("allocated_bytes", 0)))
+                    if lb < 0 or ab < 0:
+                        continue
+                    native_logical += lb
+                    native_allocated += ab
+                    seen_ops.add(receipt["op_id"])
+                except (ValueError, TypeError, AttributeError):
+                    continue
 
         overhead = _dir_tree_overhead_bytes(self.broker.state_dir)
         snapshots = _query_apfs_local_snapshots()
-        cum_logical_removed = int(v1_rem["lb"] or 0) + int(enr_col["lb"] or 0) + int(verified_logical_removed)
-        cum_alloc_removed = int(v1_rem["ab"] or 0) + int(enr_col["ab"] or 0) + int(verified_allocated_removed)
+        cum_logical_removed = int(v1_rem["lb"] or 0) + int(enr_col["lb"] or 0) + native_logical
+        cum_alloc_removed = int(v1_rem["ab"] or 0) + int(enr_col["ab"] or 0) + native_allocated
         free_delta = (free_after_bytes - free_before_bytes) if (free_before_bytes is not None and free_after_bytes is not None) else None
         net_benefit = (verified_allocated_removed if verified_allocated_removed > 0 else cum_alloc_removed) - overhead - int(regeneration_cost_bytes_est)
 
@@ -837,6 +1042,7 @@ class StorageTargetController:
             "cumulative_verified_logical_bytes_removed": cum_logical_removed,
             "cumulative_verified_allocated_bytes_removed": cum_alloc_removed,
             "actual_volume_free_space_delta_bytes": free_delta,
+            "causal_reclaim_bytes": None,
             "same_volume_quarantine_or_trash_bytes": int(v1_quar["qb"] or 0),
             "same_volume_quarantine_physical_reclaimed_bytes": 0,  # AT37: NEVER count same-vol quarantine as reclaim!
             "bytes_moved_to_external": int(bytes_moved_to_external),
@@ -871,6 +1077,7 @@ class StorageTargetController:
         include_duplicates: bool = True,
         include_docker_cache: bool = True,
         include_enrolled: bool = True,
+        include_managed_scratch: bool = True,
     ) -> dict:
         started_iso = _utc_now()
         t0 = time.monotonic()
@@ -900,10 +1107,12 @@ class StorageTargetController:
 
         def _is_cat_allowed(cat: str, target_path: str) -> bool:
             cp = cat_map.get(cat)
-            if not cp or cp.get("mode") != "auto_eligible":
+            if not cp or cp.get("mode") != "auto_eligible" or cp.get("collection_mode") in (None, "disabled", "quarantine_only"):
                 return False
             ar = cp.get("allowed_roots") or []
-            if ar and target_path:
+            if not target_path or (not ar and cat != "managed_scratch"):
+                return False
+            if ar:
                 norm = os.path.normpath(os.path.abspath(target_path))
                 if not any(norm == os.path.normpath(r) or norm.startswith(os.path.normpath(r) + "/") for r in ar):
                     return False
@@ -924,13 +1133,18 @@ class StorageTargetController:
         unresolved_categories: dict[str, dict] = {}
 
         # 1a. L1 managed scratch sweep
-        if execute and _is_cat_allowed("managed_scratch", ""):
-            l1_res = self.broker.sweep(trigger=f"controller:{trigger}")
+        if execute and include_managed_scratch and max_actions > 0 and max_bytes > 0:
+            # The broker validates category, exact artifact scope and volume pause
+            # under its final per-artifact mutation fence for every entrypoint.
+            l1_res = self.broker.sweep(
+                trigger=f"controller:{trigger}", max_objects=max_actions, max_bytes=max_bytes,
+                max_seconds=max(0.1, deadline - time.monotonic()),
+            )
         else:
             l1_res = {"removed_count": 0, "removed_logical_bytes": 0, "removed_allocated_bytes": 0}
 
         # 1b. Worktrees (L5-A)
-        if include_worktrees and roots_to_scan:
+        if include_worktrees and roots_to_scan and time.monotonic() < deadline:
             wt_stale = float(cat_map.get("merged_clean_worktrees", {}).get("min_stale_hours", 12.0))
             wt_res = jualm_adapters.GitWorktreeAdapter.discover_worktrees(
                 roots_to_scan, stale_hours=wt_stale, protected_exclusions=exclusions
@@ -962,10 +1176,11 @@ class StorageTargetController:
                 }
 
         # 1c. Build caches (L5-D)
-        if include_caches and roots_to_scan:
+        if include_caches and roots_to_scan and time.monotonic() < deadline:
             c_stale = float(cat_map.get("build_caches", {}).get("min_stale_hours", 72.0))
             c_res = jualm_adapters.BuildCacheAdapter.discover_caches(
-                roots_to_scan, stale_hours=c_stale, protected_exclusions=exclusions, include_shared_global=False
+                roots_to_scan, stale_hours=c_stale, protected_exclusions=exclusions, include_shared_global=False,
+                broker=self.broker, deadline_monotonic=deadline, max_entries=5000,
             )
             for item in c_res["caches"]:
                 if item["decision_class"] == CLASS_A:
@@ -985,7 +1200,7 @@ class StorageTargetController:
                     )
 
         # 1d. Archives & installers (L5-E)
-        if include_archives and roots_to_scan:
+        if include_archives and roots_to_scan and time.monotonic() < deadline:
             a_stale = float(cat_map.get("verified_archives", {}).get("min_stale_hours", 72.0))
             a_res = jualm_adapters.ArchiveInstallerAdapter.discover_archives(
                 roots_to_scan, stale_hours=a_stale, protected_exclusions=exclusions
@@ -1008,13 +1223,13 @@ class StorageTargetController:
                     )
 
         # 1e. Enrolled historical files (Section 5)
-        if include_enrolled:
+        if include_enrolled and time.monotonic() < deadline:
             with self.broker._tx() as conn:
                 enr_rows = [
                     dict(r)
                     for r in conn.execute(
-                        "SELECT * FROM enrollment_records WHERE state='VERIFIED_ELIGIBLE' AND decision_class IN (?,?)",
-                        (CLASS_A, CLASS_B),
+                        "SELECT * FROM enrollment_records WHERE state='VERIFIED_ELIGIBLE' AND decision_class IN (?,?) ORDER BY updated_at LIMIT ?",
+                        (CLASS_A, CLASS_B, max(0, int(max_actions))),
                     ).fetchall()
                 ]
             for er in enr_rows:
@@ -1073,8 +1288,10 @@ class StorageTargetController:
         regen_est = 0
 
         for opp in ranked:
-            if time.monotonic() >= deadline or len(actions) >= max_actions or ver_alloc >= max_bytes:
+            if time.monotonic() >= deadline or len(actions) + int(l1_res.get("removed_count", 0)) >= max_actions or ver_alloc >= max_bytes:
                 break
+            if int(opp.get("allocated_bytes", 0)) > max_bytes - ver_alloc:
+                continue
             cat = opp["category"]
             path = opp["path"]
             is_docker = opp["adapter"] == "docker_build_cache"
@@ -1141,6 +1358,7 @@ class StorageTargetController:
                     expected_policy_rev=int(cat_map[cat]["policy_rev"]),
                     expected_identity=(opp["detail"]["device"], opp["detail"]["inode"]),
                     keep_warm_floor_bytes=opp["detail"].get("min_warm_floor_bytes", 0),
+                    deadline_monotonic=deadline,
                 )
                 if res.get("status") == "COLLECTED_BUILD_CACHE":
                     regen_est += int(opp["allocated_bytes"] * float(opp["regen_cost_score"]) * 0.25)

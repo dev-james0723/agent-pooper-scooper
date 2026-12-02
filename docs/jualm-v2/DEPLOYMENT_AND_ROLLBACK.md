@@ -23,7 +23,11 @@ Before applying schema `v21` tables (`task_lifecycle`, `worktree_binding`, `stor
 ## 3. Instant Kill Switch, Policy Pause & Rollback
 
 1. Global pause: `aps jualm pause --state-dir ~/.local/share/agent-pooper-scooper/jualm`
-2. Volume pause: `aps jualm policy set-volume-pause --volume-id <vol> --paused --state-dir ~/.local/share/agent-pooper-scooper/jualm`
+2. Volume pause: `aps jualm policy set-volume-pause --volume-key <vol> --paused --state-dir ~/.local/share/agent-pooper-scooper/jualm`
 3. Category lockdown: `aps jualm policy set-category --category <cat> --mode review_only --state-dir ~/.local/share/agent-pooper-scooper/jualm`
 4. Side-by-side binary/plist rollback: repoint `~/.local/bin/aps` to `releases/<prior-tag>/venv/bin/aps`, reload LaunchAgent plists, and restore `hook-backups/` if needed.
-5. Reconstructible worktrees retired via cooperative `WorktreeBinding` can be recreated from their external manifest via `aps jualm worktree-restore --manifest <path>`; files deleted under `recovery_copy_then_delete` restore bit-for-bit via `aps jualm restore`. Direct `permanent_delete` on disposable scratch/caches cannot be undone via Trash.
+5. Reconstructible worktrees retired via cooperative `WorktreeBinding` can be recreated from their external manifest via `aps jualm worktree-retire restore --manifest-path <path>`; files deleted under `recovery_copy_then_delete` restore bit-for-bit via `aps jualm restore-recovery --recovery-id <id>`. Direct `permanent_delete` on disposable scratch/caches cannot be undone via Trash.
+
+## 4. Scoped safety repair
+
+See [SAFETY_REPAIR_NOTES.md](SAFETY_REPAIR_NOTES.md) for the repaired disposal boundaries, opt-in scheduler, and limited-pilot gates. The actual 24-hour and seven-day observation requirements remain open until observed.

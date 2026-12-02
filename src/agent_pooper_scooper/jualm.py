@@ -2098,6 +2098,95 @@ class JualmBroker:
         ).fetchone()
         return kept is not None
 
+    def _v2_collection_denial(
+        self, conn: sqlite3.Connection, path: str, *, category: str = "managed_scratch",
+        mode: str = "unlink", expected_policy_rev: int | None = None,
+        logical_bytes: int = 0,
+    ) -> str:
+        """Check live owner policy inside the caller's broker mutation fence.
+
+        Empty managed-scratch scopes mean only the separately granted, identity-
+        verified L1 roots. Other categories require explicit, valid root scopes.
+        """
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='category_policies'").fetchone() is None:
+            return ""  # A pre-v2 broker has only its explicit L1 root grants.
+        from . import jualm_discovery, jualm_intelligence
+        try:
+            if self._get_policy(conn, "global_pause").get("paused", False):
+                return "global_paused"
+            row = conn.execute("SELECT * FROM category_policies WHERE category=?", (category,)).fetchone()
+            if row is None or row["mode"] != "auto_eligible":
+                return "category_not_auto_eligible"
+            pol = dict(row)
+            revision = int(pol.get("policy_rev", 0))
+            if revision < 1 or (expected_policy_rev is not None and revision != expected_policy_rev):
+                return "category_policy_revision_changed"
+            cm = pol.get("collection_mode", "disabled")
+            if cm == "disabled":
+                return "collection_mode_disabled"
+            if mode == "unlink" and (cm != "permanent_delete" or pol["require_recovery_copy"]):
+                return "collection_mode_requires_supported_recovery"
+            if mode == "quarantine" and cm not in ("permanent_delete", "quarantine_only"):
+                return "collection_mode_disallows_quarantine"
+            if mode == "recovery_copy_then_delete" and cm not in ("permanent_delete", "recovery_copy_then_delete"):
+                return "collection_mode_disallows_recovery_collection"
+            if mode not in ("unlink", "quarantine", "recovery_copy_then_delete"):
+                return "collection_mode_unsupported"
+            if int(pol["max_batch_bytes"]) <= 0 or logical_bytes > int(pol["max_batch_bytes"]):
+                return "category_byte_budget_exceeded"
+            if not path or not os.path.isabs(path) or os.path.normpath(path) != path:
+                return "category_scope_invalid_path"
+            # Cache leases protect the member through every cleanup route, not
+            # just the native cache adapter. Expiry never implies release.
+            for lease in conn.execute("SELECT cache_path FROM cache_lease WHERE state!='RELEASED'"):
+                lease_path = lease["cache_path"]
+                if (not isinstance(lease_path, str) or not os.path.isabs(lease_path)
+                        or os.path.normpath(lease_path) != lease_path
+                        or any(ord(ch) < 32 for ch in lease_path)
+                        or os.path.realpath(lease_path) != lease_path):
+                    return "cache_lease_scope_unverifiable"
+                if (jualm_discovery.path_matches_prefix(path, lease_path)
+                        or jualm_discovery.path_matches_prefix(lease_path, path)):
+                    return "active_or_expired_cache_lease"
+            allowed = json.loads(pol["allowed_roots_json"])
+            if not isinstance(allowed, list) or any(not isinstance(p, str) or not os.path.isabs(p) or os.path.normpath(p) != p for p in allowed):
+                return "category_scope_invalid"
+            if not allowed and category != "managed_scratch":
+                return "category_scope_required"
+            matched = not allowed
+            for scope in allowed:
+                if scope in (os.path.sep, os.path.expanduser("~")):
+                    return "category_scope_too_broad"
+                scope_fd, scope_st = _open_root_nofollow(scope)
+                try:
+                    if scope_st.st_uid != os.getuid():
+                        return "category_scope_owner_changed"
+                finally:
+                    os.close(scope_fd)
+                matched = matched or jualm_discovery.path_matches_prefix(path, scope)
+            if not matched:
+                return "category_scope_mismatch"
+            exclusions = [r["path"] for r in conn.execute("SELECT path FROM protected_exclusions")]
+            denied, reason = jualm_intelligence.hard_deny_check(path, protected_exclusions=exclusions)
+            if denied:
+                return "hard_deny:" + reason
+            dev = os.lstat(path).st_dev
+            for volume in conn.execute("SELECT mount_path FROM volume_targets WHERE paused=1"):
+                mount = volume["mount_path"]
+                if not isinstance(mount, str) or not os.path.isabs(mount):
+                    return "volume_pause_unverifiable"
+                if jualm_discovery.path_matches_prefix(path, mount):
+                    return "volume_paused"
+                vfd, vst = _open_root_nofollow(mount)
+                try:
+                    if vst.st_dev == dev:
+                        return "volume_paused"
+                finally:
+                    os.close(vfd)
+            return ""
+        except (OSError, JualmError, sqlite3.Error, ValueError, TypeError, KeyError):
+            return "collection_policy_unverifiable"
+
     def sweep(
         self,
         *,
@@ -2255,6 +2344,16 @@ class JualmBroker:
                 if root is None or root["ac_owned"] or not root["canary_verified"] or root["paused"]:
                     bump_reason("root_paused_or_unverified")
                     continue
+                artifact_path = os.path.join(root["path"], art["relative_path"])
+                policy_denial = self._v2_collection_denial(
+                    conn, artifact_path, mode=mode,
+                    logical_bytes=removed_logical + int(art["logical_bytes"]),
+                )
+                if policy_denial:
+                    bump_reason(policy_denial)
+                    continue
+                policy_row = conn.execute("SELECT policy_rev FROM category_policies WHERE category='managed_scratch'").fetchone()
+                sweep_policy_rev = int(policy_row["policy_rev"]) if policy_row is not None else None
                 if art["state"] not in ("SEALED", "ELIGIBLE", "WAITING_REFS"):
                     if art["state"] == "REVIEW":
                         bump_reason(art["keep_reason"] or "review_required")
@@ -2467,6 +2566,18 @@ class JualmBroker:
                                         bump_reason("global_paused" if cur_gpause else "root_paused_or_unverified")
                                         gpause = bool(cur_gpause)
                                         break
+                                    policy_denial = self._v2_collection_denial(
+                                        conn, artifact_path, mode=mode, expected_policy_rev=sweep_policy_rev,
+                                        logical_bytes=removed_logical + int(art["logical_bytes"]),
+                                    )
+                                    if policy_denial:
+                                        conn.execute("UPDATE ops SET state='reconciled', finished_at=? WHERE op_id=?", (_utc_now(), item_op_id))
+                                        conn.execute(
+                                            "UPDATE artifacts SET state='SEALED', keep_reason=?, version=version+1, updated_at=? WHERE artifact_id=?",
+                                            (policy_denial, _utc_now(), aid),
+                                        )
+                                        bump_reason(policy_denial)
+                                        continue
                                     post_commit_st = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
                                     if (
                                         not stat.S_ISREG(post_commit_st.st_mode)
@@ -2691,7 +2802,8 @@ class JualmBroker:
             status = "ACTIVE_REMOVED"
             action_mode = "PERMANENT_DELETE"
             actual_outcome = "PERMANENTLY_DELETED"
-            causal_reclaim = free_delta if (mutated_dev_count <= 1 and free_delta is not None and free_delta > 0) else None
+            # statvfs also includes concurrent writers, snapshots and delayed frees.
+            causal_reclaim = None
         elif quarantined_count > 0:
             status = "QUARANTINED_NO_RECLAIM"
             action_mode = "QUARANTINE"
@@ -3545,6 +3657,86 @@ class JualmBroker:
                 os.close(fd)
         return None
 
+    def configure_controller_maintenance(
+        self, *, enabled: bool, include_build_caches: bool = False,
+        include_enrolled: bool = False, interval_seconds: float = 300.0,
+        max_actions: int = 5, max_bytes: int = PILOT_MAX_BYTES,
+        max_seconds: float = 5.0,
+    ) -> dict:
+        """Opt in to target maintenance in the existing scheduler, with hard caps.
+
+        Enabling scheduling grants no new category or path authority. Every
+        category still needs its own explicit scopes and final mutation proofs.
+        """
+        if max_actions < 1 or max_bytes < 1 or max_seconds <= 0 or interval_seconds < 300:
+            raise JualmError("invalid_controller_maintenance_budget")
+        with self._tx() as conn:
+            config = self._get_policy(conn, "storage_controller")
+            config.update(
+                enabled=bool(enabled), include_build_caches=bool(include_build_caches),
+                include_enrolled=bool(include_enrolled),
+                interval_seconds=min(86400.0, float(interval_seconds)),
+                max_actions=min(5, int(max_actions)), max_bytes=min(PILOT_MAX_BYTES, int(max_bytes)),
+                max_seconds=min(5.0, float(max_seconds)),
+            )
+            self._set_policy(conn, "storage_controller", config)
+            return config
+
+    def _run_due_storage_controller(self, now: float) -> dict:
+        from . import jualm_controller
+        with self._tx() as conn:
+            cfg = self._get_policy(conn, "storage_controller")
+            if cfg.get("enabled") is not True:
+                return {"status": "disabled", "ran": False}
+            if self._get_policy(conn, "global_pause").get("paused", False):
+                return {"status": "global_paused", "ran": False}
+            try:
+                interval = max(300.0, float(cfg.get("interval_seconds", 300.0)))
+                if now - float(cfg.get("last_run_epoch", 0.0)) < interval:
+                    return {"status": "not_due", "ran": False}
+                max_actions = min(5, max(1, int(cfg.get("max_actions", 5))))
+                max_bytes = min(PILOT_MAX_BYTES, max(1, int(cfg.get("max_bytes", PILOT_MAX_BYTES))))
+                max_seconds = min(5.0, max(0.1, float(cfg.get("max_seconds", 5.0))))
+            except (TypeError, ValueError):
+                return {"status": "invalid_configuration", "ran": False}
+            roots: list[str] = []
+            if cfg.get("include_build_caches") is True:
+                policy = conn.execute("SELECT * FROM category_policies WHERE category='build_caches'").fetchone()
+                if policy is not None:
+                    try:
+                        scopes = json.loads(policy["allowed_roots_json"])
+                        if not isinstance(scopes, list) or len(scopes) > 4:
+                            scopes = []
+                        for path in scopes:
+                            if not self._v2_collection_denial(conn, path, category="build_caches"):
+                                roots.append(path)
+                    except (ValueError, TypeError):
+                        pass
+            include_enrolled = cfg.get("include_enrolled") is True
+            if not roots and not include_enrolled:
+                return {"status": "no_authorized_categories", "ran": False}
+            # Claim one finite interval under the same broker fence as config.
+            cfg["last_run_epoch"] = now
+            self._set_policy(conn, "storage_controller", cfg)
+        controller = jualm_controller.StorageTargetController(self)
+        volumes = controller.evaluate_volumes()
+        if not any(v.get("mounted") and not v.get("paused") and not v.get("target_met") for v in volumes):
+            return {"status": "target_met_or_volume_unavailable", "ran": False}
+        result = controller.run_cycle(
+            trigger="autopilot_storage_target", execute=True, search_roots=roots,
+            max_actions=max_actions, max_bytes=max_bytes, max_seconds=max_seconds,
+            include_managed_scratch=False, include_worktrees=False,
+            include_caches=bool(roots), include_archives=False,
+            include_duplicates=False, include_docker_cache=False,
+            include_enrolled=include_enrolled,
+        )
+        return {
+            "status": result.get("status", "completed"), "ran": True,
+            "run_id": result.get("run_id"),
+            "verified_logical_bytes_removed": result.get("accounting", {}).get("verified_logical_bytes_removed", 0),
+            "verified_allocated_bytes_removed": result.get("accounting", {}).get("verified_allocated_bytes_removed", 0),
+        }
+
     def run_background_maintenance(self, *, now: float | None = None) -> dict:
         """Execute immediate event-queue drain plus bounded 5m sweep, 30m orphan reconcile, and 24h audit."""
         ext_lock = self._external_writer_lock_held()
@@ -3614,8 +3806,14 @@ class JualmBroker:
         except Exception:
             discovery_step = {"status": "skipped_error"}
 
+        controller_step = {"status": "not_run", "ran": False}
+        try:
+            controller_step = self._run_due_storage_controller(ts)
+        except (JualmError, OSError, sqlite3.Error, ValueError) as exc:
+            controller_step = {"status": "retained_controller_error", "ran": False, "reason": type(exc).__name__}
         pres = self.evaluate_pressure()
         return {
+            "controller_step": controller_step,
             "processed_events": qres.get("processed_events", 0),
             "queue_sweeps": qres.get("sweeps", 0),
             "sweep_ran": sweep_ran,

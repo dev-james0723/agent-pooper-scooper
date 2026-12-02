@@ -12,7 +12,7 @@
   - `BuildCacheAdapter`: lease-aware (`cache_lease`) cache lifecycle, warm floor (`warm_floor_bytes`), offline risk guard, same-filesystem `st_dev` `pnpm`/`uv` store compatibility metadata (zero forced manager migration).
   - `ArchiveInstallerAdapter` & `AgentArtifactAdapter`: CRC/SHA-256 archive verification, standalone backup protection, abandoned session detection with transcripts/memory/credentials protected.
 - `jualm_controller.py`: L6 autonomous closed-loop controller (`StorageTargetController`), external mount UUID/headroom/read-only verification (no bare mount / internal spill), atomic `storage_reservation` admission/adjust/release, statistical `pressure_sample` / `forecast_pressure` (`UNKNOWN` on `< 3` samples or high dispersion, explicit GB + GiB), durable `task_lifecycle` state machine, 13-metric physical accounting, self-compaction, File Room bridge `2.1` export.
-- `jualm_cli.py`: CLI subcommands including `reserve`, `reservation-adjust`, `reservation-release`, `forecast`, `cache-lease`, `task-event`, `worktree-retire`, `worktree-restore`, `optimize-media`, and v1/v2 subcommands.
+- `jualm_cli.py`: CLI subcommands including `reserve`, `reservation-adjust`, `reservation-release`, `forecast`, `cache-lease`, `task-event`, `worktree-retire`, `worktree-retire restore`, `media-optimize`, and v1/v2 subcommands.
 - `cleanup_classifier.py`: Strictly read-only vendored classifier (`CANDIDATE_REVIEW_ONLY`, `cleanup_authorized=False`).
 
 ## 2. Additive SQLite Schema v21 Tables

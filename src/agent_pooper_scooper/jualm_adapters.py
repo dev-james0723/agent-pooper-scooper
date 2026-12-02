@@ -144,22 +144,28 @@ def _run_git(repo_dir: str, git_args: list[str], *, timeout: float = 15.0) -> su
     return _run(safe_argv, env=safe_env, timeout=timeout)
 
 
-def _live_process_snapshot_with_status(*, include_lsof: bool = True) -> tuple[set[str], str, bool]:
+def _live_process_snapshot_with_status(*, include_lsof: bool = True, deadline_monotonic: float | None = None) -> tuple[set[str], str, bool]:
     """Capture active process args, CWDs, and whether lsof inspection completed cleanly."""
     live_args = ""
     cwds: set[str] = set()
     lsof_complete = not include_lsof
+    def remaining(cap):
+        return cap if deadline_monotonic is None else max(0.001, min(cap, deadline_monotonic - time.monotonic()))
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return cwds, live_args, False
     try:
-        r = _run(["/bin/ps", "-axo", "args"], timeout=5.0)
+        r = _run(["/bin/ps", "-axo", "args"], timeout=remaining(5.0))
         if r.returncode == 0:
             live_args = r.stdout
     except (OSError, subprocess.SubprocessError):
         pass
     if include_lsof:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return cwds, live_args, False
         lsof_bin = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else "")
         if lsof_bin:
             try:
-                r = _run([lsof_bin, "-nP", "-d", "cwd", "-Fn"], timeout=8.0)
+                r = _run([lsof_bin, "-nP", "-d", "cwd", "-Fn"], timeout=remaining(8.0))
                 if r.returncode in (0, 1):
                     lsof_complete = True
                     for line in r.stdout.splitlines():
@@ -172,18 +178,21 @@ def _live_process_snapshot_with_status(*, include_lsof: bool = True) -> tuple[se
     return cwds, live_args, lsof_complete
 
 
-def _live_process_snapshot(*, include_lsof: bool = True) -> tuple[set[str], str]:
+def _live_process_snapshot(*, include_lsof: bool = True, deadline_monotonic: float | None = None) -> tuple[set[str], str]:
     """Capture active process args and (best-effort bounded) process CWDs."""
-    cwds, live_args, _ok = _live_process_snapshot_with_status(include_lsof=include_lsof)
+    cwds, live_args, _ok = _live_process_snapshot_with_status(include_lsof=include_lsof, **({"deadline_monotonic": deadline_monotonic} if deadline_monotonic is not None else {}))
     return cwds, live_args
 
 
-def _cache_open_file_blocker(path: str) -> str | None:
+def _cache_open_file_blocker(path: str, *, deadline_monotonic: float | None = None) -> str | None:
     lsof = shutil.which("lsof")
     if lsof is None:
         return "open_file_inspection_unavailable"
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return "open_file_inspection_deadline_exceeded"
+    timeout = 8.0 if deadline_monotonic is None else max(0.001, min(8.0, deadline_monotonic - time.monotonic()))
     try:
-        files = _run([lsof, "-nP", "-Fp", "+D", path], timeout=8.0)
+        files = _run([lsof, "-nP", "-Fp", "+D", path], timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return "open_file_inspection_unverified"
     if files.returncode == 1 and not files.stdout.strip() and not files.stderr.strip():
@@ -203,8 +212,12 @@ def _is_path_active(path: str, active_cwds: set[str], live_ps: str) -> bool:
     return False
 
 
-def _measure_tree(path: str, *, max_entries: int = 80_000, max_depth: int = 32) -> dict:
-    u = disk.walk_usage(path, max_entries=max_entries, max_depth=max_depth)
+def _measure_tree(path: str, *, max_entries: int = 80_000, max_depth: int = 32,
+                  deadline_monotonic: float | None = None) -> dict:
+    def deadline_check(_fd):
+        return "scan_deadline_exceeded" if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic else None
+    u = disk.walk_usage(path, max_entries=max_entries, max_depth=max_depth,
+                        directory_check=deadline_check if deadline_monotonic is not None else None)
     return {
         "logical_bytes": int(u.apparent_bytes),
         "allocated_bytes": int(u.allocated_bytes),
@@ -250,6 +263,8 @@ def _safe_remove_directory_tree(
     mtime_cutoff_ns: int | None = None,
     forbid_git: bool = False,
     protected_exclusions: list[str] | tuple[str, ...] = (),
+    verified_files: dict[str, tuple[int, int, int, int, int]] | None = None,
+    deadline_monotonic: float | None = None,
 ) -> tuple[int, int]:
     """Deterministic symlink-safe directory removal without calling shell ``rm -rf``.
 
@@ -284,6 +299,8 @@ def _safe_remove_directory_tree(
     alloc_removed = 0
     seen_inodes: set[tuple[int, int]] = set()
     verified_entries: dict[str, tuple[int, int, int, int, int]] = {}
+    preflight_files: set[str] = set()
+    removed_files: set[str] = set()
 
     def _walk(cur_fd: int, directory: str, depth: int, *, remove: bool) -> None:
         nonlocal files_removed, alloc_removed
@@ -296,6 +313,8 @@ def _safe_remove_directory_tree(
                     raise jualm.JualmError("directory_preflight_entry_limit")
                 entries.append(ent)
         for ent in entries:
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise jualm.JualmError("directory_operation_deadline_exceeded")
             entry_path = os.path.join(directory, ent.name)
             denied, reason = jualm_intelligence.hard_deny_check(entry_path, protected_exclusions=protected_exclusions)
             if denied:
@@ -315,6 +334,13 @@ def _safe_remove_directory_tree(
                 raise jualm.JualmError("directory_entry_not_disposable_regular_file")
             if mtime_cutoff_ns is not None and not stat.S_ISDIR(est.st_mode) and est.st_mtime_ns > mtime_cutoff_ns:
                 raise jualm.JualmError("directory_entry_no_longer_stale", entry_path)
+            if verified_files is not None and not stat.S_ISDIR(est.st_mode):
+                expected = verified_files.get(entry_path)
+                observed = (est.st_dev, est.st_ino, est.st_size, est.st_mtime_ns, est.st_ctime_ns)
+                if not stat.S_ISREG(est.st_mode) or expected != observed:
+                    raise jualm.JualmError("directory_entry_provenance_changed", entry_path)
+                if not remove:
+                    preflight_files.add(entry_path)
             identity = (est.st_dev, est.st_ino, est.st_mode, est.st_ctime_ns, est.st_mtime_ns)
             if remove:
                 if verified_entries.get(entry_path) != identity:
@@ -326,6 +352,7 @@ def _safe_remove_directory_tree(
             if stat.S_ISLNK(est.st_mode) or not stat.S_ISDIR(est.st_mode):
                 if remove:
                     os.unlink(ent.name, dir_fd=cur_fd)
+                    removed_files.add(entry_path)
                     key = (int(est.st_dev), int(est.st_ino))
                     if key not in seen_inodes and est.st_nlink == 1:
                         seen_inodes.add(key)
@@ -371,11 +398,15 @@ def _safe_remove_directory_tree(
                 if mtime_cutoff_ns is not None and dst.st_mtime_ns > mtime_cutoff_ns:
                     raise jualm.JualmError("directory_no_longer_stale", norm)
                 _walk(dfd, norm, 0, remove=False)
+                if verified_files is not None and preflight_files != set(verified_files):
+                    raise jualm.JualmError("directory_expected_file_set_changed")
             except (OSError, jualm.JualmError) as exc:
                 raise _DirectoryPreflightError("directory_preflight_refused", str(exc)) from exc
             if mtime_cutoff_ns is not None and os.fstat(dfd).st_mtime_ns > mtime_cutoff_ns:
                 raise _DirectoryPreflightError("directory_no_longer_stale", norm)
             _walk(dfd, norm, 0, remove=True)
+            if verified_files is not None and removed_files != set(verified_files):
+                raise jualm.JualmError("directory_removed_file_set_unverified")
         finally:
             os.close(dfd)
         os.rmdir(leaf, dir_fd=parent_fd)
@@ -1027,7 +1058,7 @@ class GitWorktreeAdapter:
                 "logical_bytes_removed": fresh["logical_bytes"],
                 "allocated_bytes_removed": fresh["allocated_bytes"],
                 "free_delta_bytes": free_delta,
-                "causal_reclaim_bytes": free_delta if (free_delta is not None and free_delta > 0) else None,
+                "causal_reclaim_bytes": None,
             }
         if removal_guard is not None:
             return {"path": norm, "status": "KEEP_WORKTREE_UNREGISTERED", "actual_outcome": "RETAINED"}
@@ -2028,12 +2059,19 @@ class BuildCacheAdapter:
         return None
 
     @staticmethod
-    def _scan_cache_recency(norm: str, *, max_files: int = 5000) -> tuple[float, bool]:
+    def _scan_cache_recency(norm: str, *, max_files: int = 5000,
+                            deadline_monotonic: float | None = None) -> tuple[float, bool]:
         """Return (age_hours, truncated). Callers MUST fail closed when truncated."""
         latest_m = os.lstat(norm).st_mtime
         checked = 0
         truncated = False
-        for dp, _dns, fns in os.walk(norm, followlinks=False):
+        def scan_error(error):
+            raise error
+        for dp, dns, fns in os.walk(norm, followlinks=False, onerror=scan_error):
+            checked += len(dns)
+            if checked >= max_files or (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic):
+                truncated = True
+                break
             for fn in fns:
                 checked += 1
                 try:
@@ -2041,13 +2079,64 @@ class BuildCacheAdapter:
                     if mt > latest_m:
                         latest_m = mt
                 except OSError:
-                    pass
-                if checked >= max_files:
+                    truncated = True
+                    break
+                if checked >= max_files or (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic):
                     truncated = True
                     break
             if truncated:
                 break
         return max(0.0, (time.time() - latest_m) / 3600.0), truncated
+
+    @classmethod
+    def _verified_cache_contents(
+        cls, broker, conn, norm: str, *, deadline_monotonic: float | None = None,
+        max_entries: int = 5000, max_proof_bytes: int = 256 * 1024 * 1024,
+    ) -> tuple[dict[str, dict], str]:
+        """Require real producer checkpoints for every file, never a cache name alone."""
+        if broker is None:
+            return {}, "managed_cache_provenance_unavailable"
+        if "node_modules" in Path(norm).parts:
+            return {}, "project_dependencies_preserved"
+        for parent in (Path(norm), *Path(norm).parents):
+            if os.path.lexists(parent / ".git"):
+                return {}, "project_git_content_preserved"
+        artifacts = {}
+        visited = 0
+        proof_bytes = 0
+        deadline = min(deadline_monotonic, time.monotonic() + 5.0) if deadline_monotonic is not None else time.monotonic() + 5.0
+        try:
+            broker._resolve_managed_path(conn, norm)
+            def failed_scan(error):
+                raise error
+            for directory, dirs, names in os.walk(norm, followlinks=False, onerror=failed_scan):
+                visited += len(dirs) + len(names)
+                if visited > max_entries:
+                    return {}, "cache_provenance_scan_limit"
+                if time.monotonic() >= deadline:
+                    return {}, "cache_provenance_deadline_exceeded"
+                for name in dirs:
+                    child = os.path.join(directory, name)
+                    if name == ".git" or os.path.islink(child) or os.path.ismount(child):
+                        return {}, "cache_provenance_directory_refused"
+                for name in names:
+                    child = os.path.join(directory, name)
+                    if name == ".git":
+                        return {}, "project_git_content_preserved"
+                    proof_bytes += os.lstat(child).st_size
+                    if proof_bytes > max_proof_bytes:
+                        return {}, "cache_provenance_byte_budget_exceeded"
+                    art, reason = jualm_intelligence.verified_managed_disposable_proof(
+                        broker, conn, child, deadline_monotonic=deadline,
+                    )
+                    if art is None:
+                        return {}, reason or "cache_file_provenance_unverified"
+                    artifacts[child] = art
+        except (OSError, ValueError, jualm.JualmError):
+            return {}, "cache_provenance_unverifiable"
+        if not artifacts:
+            return {}, "cache_has_no_registered_disposable_contents"
+        return artifacts, ""
 
     @classmethod
     def discover_caches(
@@ -2058,11 +2147,26 @@ class BuildCacheAdapter:
         stale_hours: float = 72.0,
         protected_exclusions: list[str] | tuple[str, ...] = (),
         include_shared_global: bool = True,
+        broker: jualm.JualmBroker | None = None,
+        deadline_monotonic: float | None = None,
+        max_entries: int = 5000,
     ) -> dict:
-        active_cwds, live_ps = _live_process_snapshot()
+        active_cwds, live_ps = _live_process_snapshot(
+            **({"deadline_monotonic": deadline_monotonic} if deadline_monotonic is not None else {})
+        )
         home_dir = os.path.normpath(os.path.abspath(home or os.path.expanduser("~")))
         items: list[dict] = []
         seen: set[str] = set()
+        visited = 0
+        scan_truncated = False
+        entry_budget = max(1, int(max_entries))
+
+        def budget_exhausted() -> bool:
+            nonlocal scan_truncated
+            if visited >= entry_budget or (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic):
+                scan_truncated = True
+                return True
+            return False
 
         def _eval_cache(
             path: str,
@@ -2074,6 +2178,9 @@ class BuildCacheAdapter:
             project_root: str | None = None,
             ai_model: bool = False,
         ) -> None:
+            nonlocal scan_truncated
+            if budget_exhausted():
+                return
             norm = os.path.normpath(os.path.abspath(path))
             if norm in seen or not os.path.isdir(norm) or os.path.islink(norm):
                 return
@@ -2094,7 +2201,9 @@ class BuildCacheAdapter:
             if _is_path_active(norm, active_cwds, live_ps) or (not shared and _is_path_active(real_project, active_cwds, live_ps)):
                 reasons.append("active_cache_or_project_in_use")
             try:
-                age_h, truncated = cls._scan_cache_recency(norm)
+                age_h, truncated = cls._scan_cache_recency(
+                    norm, max_files=entry_budget, deadline_monotonic=deadline_monotonic,
+                )
             except OSError:
                 age_h, truncated = 0.0, True
             if truncated and age_h >= min_stale_h:
@@ -2104,13 +2213,27 @@ class BuildCacheAdapter:
             if shared and regen_cost >= 0.6:
                 reasons.append("reusable_shared_cache_high_redownload_cost")
 
-            sz = _measure_tree(norm, max_entries=50_000)
+            sz = _measure_tree(norm, max_entries=entry_budget, deadline_monotonic=deadline_monotonic)
+            if not sz["complete"]:
+                reasons.append("cache_measurement_incomplete")
+            scan_truncated = scan_truncated or truncated or not sz["complete"]
+            if budget_exhausted():
+                reasons.append("cache_discovery_budget_exceeded")
             if sz["allocated_bytes"] < 4096 and not reasons:
                 return
             meta = cls._detect_manager_meta(real_project, ecosystem)
             warm_floor = 64 * 1024 * 1024 if shared else 0
             regen_sec = round(float(regen_cost) * max(10.0, sz["allocated_bytes"] / (50.0 * 1024 * 1024)), 1)
-            decision = CLASS_A if not reasons else (CLASS_C if shared and not ai_model and "active_cache_or_project_in_use" not in reasons else CLASS_D)
+            provenance_reason = "managed_cache_provenance_unavailable"
+            if not reasons and broker is not None:
+                with broker._tx() as conn:
+                    _proof, provenance_reason = cls._verified_cache_contents(
+                        broker, conn, norm, deadline_monotonic=deadline_monotonic,
+                        max_entries=entry_budget,
+                    )
+            if provenance_reason:
+                reasons.append(provenance_reason)
+            decision = CLASS_A if not reasons else (CLASS_C if not ai_model and "active_cache_or_project_in_use" not in reasons else CLASS_D)
             items.append(
                 {
                     "kind": "build_cache",
@@ -2140,10 +2263,15 @@ class BuildCacheAdapter:
 
         # 1. Scan project-local build caches inside search_roots
         for root in search_roots:
+            if budget_exhausted():
+                break
             rnorm = os.path.normpath(os.path.abspath(root))
             if not os.path.isdir(rnorm) or os.path.islink(rnorm):
                 continue
             for dirpath, dirnames, filenames in os.walk(rnorm, followlinks=False):
+                visited += 1 + len(dirnames) + len(filenames)
+                if budget_exhausted():
+                    break
                 depth = 0 if dirpath == rnorm else os.path.relpath(dirpath, rnorm).count(os.sep) + 1
                 for rel_sub, eco, markers, cost in cls.PROJECT_CACHE_RULES:
                     cand = os.path.join(dirpath, rel_sub)
@@ -2184,6 +2312,8 @@ class BuildCacheAdapter:
                 (os.path.join(home_dir, ".cargo", "registry", "cache"), "cargo_registry_cache", True, 0.65, 336.0, False),
             ]
             for spath, eco, is_sh, cost, min_h, is_ai in shared_specs:
+                if budget_exhausted():
+                    break
                 if os.path.isdir(spath):
                     _eval_cache(spath, eco, is_sh, cost, min_h, project_root=spath, ai_model=is_ai)
 
@@ -2191,6 +2321,8 @@ class BuildCacheAdapter:
         eligible = [i for i in items if i["decision_class"] == CLASS_A]
         return {
             "schema": "jualm.build-caches.v2",
+            "scan_truncated": scan_truncated,
+            "visited_entries": visited,
             "total_caches": len(items),
             "eligible_count": len(eligible),
             "eligible_allocated_bytes": sum(i["allocated_bytes"] for i in eligible),
@@ -2210,8 +2342,10 @@ class BuildCacheAdapter:
         keep_warm_floor_bytes: int = 0,
         expected_policy_rev: int | None = None,
         expected_identity: tuple[int, int] | None = None,
+        deadline_monotonic: float | None = None,
     ) -> dict:
         norm = os.path.normpath(os.path.abspath(cache_path))
+        deadline_args = {"deadline_monotonic": deadline_monotonic} if deadline_monotonic is not None else {}
 
         def retain(status: str, reason: str = "") -> dict:
             return {"path": norm, "status": status, "reason": reason, "action_mode": "NONE",
@@ -2225,6 +2359,8 @@ class BuildCacheAdapter:
                     return lease["lease_id"]
             return None
 
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return retain("KEEP_CACHE_DEADLINE_EXCEEDED")
         if broker is None and not dry_run:
             return retain("KEEP_CACHE_COLLECTOR_AUTHORITY_MISSING")
         try:
@@ -2262,7 +2398,7 @@ class BuildCacheAdapter:
         eff_stale = max(float(stale_hours), extra_stale, (policy or {}).get("min_stale_hours", 0))
         if not math.isfinite(eff_stale):
             return retain("KEEP_CACHE_POLICY_REFUSED", "invalid_staleness_threshold")
-        active_cwds, live_ps, process_complete = _live_process_snapshot_with_status()
+        active_cwds, live_ps, process_complete = _live_process_snapshot_with_status(**deadline_args)
         if not dry_run and (not process_complete or not live_ps):
             return retain("KEEP_CACHE_PROCESS_INSPECTION_UNVERIFIED")
         if _is_path_active(norm, active_cwds, live_ps) or _is_path_active(proj_root, active_cwds, live_ps):
@@ -2270,17 +2406,23 @@ class BuildCacheAdapter:
         if os.path.exists(os.path.join(norm, ".git")):
             return {"path": norm, "status": "KEEP_GIT_ROOT_REFUSED", "action_mode": "NONE", "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
         try:
-            age_h, truncated = cls._scan_cache_recency(norm)
+            age_h, truncated = cls._scan_cache_recency(norm, **deadline_args)
         except OSError:
             return {"path": norm, "status": "KEEP_RECENCY_UNVERIFIABLE", "action_mode": "NONE", "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
         if truncated or age_h < eff_stale:
             return {"path": norm, "status": "KEEP_RECENT_OR_TRUNCATED", "age_hours": round(age_h, 2), "action_mode": "NONE", "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
-        sz = _measure_tree(norm, max_entries=50_000)
+        sz = _measure_tree(norm, max_entries=5000, **deadline_args)
         if not sz["complete"]:
             return retain("KEEP_CACHE_SCAN_UNVERIFIABLE")
         if keep_warm_floor_bytes > 0:
             return {"path": norm, "status": "KEEP_BELOW_WARM_FLOOR", "allocated_bytes": sz["allocated_bytes"], "action_mode": "NONE", "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
         if dry_run:
+            if broker is None:
+                return retain("KEEP_CACHE_PROVENANCE_UNVERIFIED", "managed_cache_provenance_unavailable")
+            with broker._tx() as conn:
+                _artifacts, proof_reason = cls._verified_cache_contents(broker, conn, norm, **deadline_args)
+            if proof_reason:
+                return retain("KEEP_CACHE_PROVENANCE_UNVERIFIED", proof_reason)
             return {"path": norm, "status": "DRY_RUN_ELIGIBLE", "allocated_bytes": sz["allocated_bytes"], "action_mode": "NONE", "actual_outcome": "CANDIDATE_ONLY", "trash_moved": False, "allocated_bytes_removed": 0}
         avail_before = None
         parent_dir = os.path.dirname(norm) or "/"
@@ -2306,7 +2448,7 @@ class BuildCacheAdapter:
             lease_id = overlapping_lease(conn)
             if lease_id:
                 return {**retain("KEEP_ACTIVE_CACHE_LEASE"), "lease_id": lease_id}
-            active_cwds, live_ps, process_complete = _live_process_snapshot_with_status()
+            active_cwds, live_ps, process_complete = _live_process_snapshot_with_status(**deadline_args)
             if not process_complete or not live_ps:
                 return retain("KEEP_CACHE_PROCESS_INSPECTION_UNVERIFIED")
             if _is_path_active(norm, active_cwds, live_ps) or _is_path_active(proj_root, active_cwds, live_ps):
@@ -2334,9 +2476,25 @@ class BuildCacheAdapter:
                         or jualm_discovery.path_matches_prefix(prior_path, physical_path)):
                     return {**retain("KEEP_CACHE_UNKNOWN_PRIOR_EFFECT"), "operation_id": pending["op_id"]}
 
-            blocker = _cache_open_file_blocker(norm)
+            managed_artifacts, proof_reason = cls._verified_cache_contents(broker, conn, norm, **deadline_args)
+            if proof_reason:
+                return retain("KEEP_CACHE_PROVENANCE_UNVERIFIED", proof_reason)
+            logical_bytes = sum(int(art["size"]) for art in managed_artifacts.values())
+            blocker = broker._v2_collection_denial(
+                conn, norm, category="build_caches", logical_bytes=logical_bytes,
+                expected_policy_rev=policy["policy_rev"],
+            )
+            if blocker:
+                return retain("KEEP_CACHE_POLICY_REFUSED", blocker)
+            verified_files = {
+                path: (art["dev"], art["inode"], art["size"], art["mtime_ns"], art["ctime_ns"])
+                for path, art in managed_artifacts.items()
+            }
+            blocker = _cache_open_file_blocker(norm, **deadline_args)
             if blocker:
                 return retain("KEEP_CACHE_IN_USE_OR_UNVERIFIED", blocker)
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return retain("KEEP_CACHE_DEADLINE_EXCEEDED")
             operation_id = "op_cache_" + hashlib.sha256(f"{cache_id}:{time.time_ns()}".encode()).hexdigest()[:24]
             proof = json.dumps({"path": norm, "device": identity[0], "inode": identity[1]}, sort_keys=True)
             conn.execute(
@@ -2344,22 +2502,53 @@ class BuildCacheAdapter:
                 "expected_identity_json,state,created_at) VALUES(?,?,'build_cache_unlink',?,0,?,'native_intent',?)",
                 (operation_id, cache_id, policy["policy_rev"], proof, _utc_now()),
             )
-            # Persist the intent while retaining the broker's process and file locks.
+            member_ops = {}
+            for art in managed_artifacts.values():
+                member_id = operation_id + "_" + art["artifact_id"]
+                member_ops[art["artifact_id"]] = member_id
+                reserved = conn.execute(
+                    "UPDATE artifacts SET state='RESERVED', version=version+1, updated_at=? "
+                    "WHERE artifact_id=? AND version=?",
+                    (_utc_now(), art["artifact_id"], art["version"]),
+                )
+                if reserved.rowcount != 1:
+                    raise jualm.JualmError("cache_member_reservation_conflict")
+                conn.execute(
+                    "INSERT INTO ops(op_id,artifact_id,action,expected_version,expected_generation,"
+                    "expected_identity_json,state,created_at) "
+                    "VALUES(?,?,'build_cache_member_hold',?,?,?,'intent',?)",
+                    (member_id, art["artifact_id"], art["version"] + 1, art["generation"],
+                     json.dumps({"parent_operation_id": operation_id, "path": norm}, sort_keys=True), _utc_now()),
+                )
+            # Persist directory intent and every constituent reservation under the same fence.
             conn.commit()
             conn.execute("BEGIN IMMEDIATE")
             try:
                 mtime_cutoff_ns = time.time_ns() - int(eff_stale * 3_600_000_000_000)
                 files_rm, alloc_rm = _safe_remove_directory_tree(
                     norm, expected_identity=identity, mtime_cutoff_ns=mtime_cutoff_ns,
-                    forbid_git=True, protected_exclusions=exclusions,
+                    forbid_git=True, protected_exclusions=exclusions, verified_files=verified_files,
+                    **deadline_args,
                 )
                 if os.path.lexists(norm):
                     raise jualm.JualmError("cache_still_present_after_removal")
             except _DirectoryPreflightError as exc:
                 conn.execute("UPDATE ops SET state='reconciled', finished_at=? WHERE op_id=?", (_utc_now(), operation_id))
+                for art in managed_artifacts.values():
+                    conn.execute("UPDATE ops SET state='reconciled', finished_at=? WHERE op_id=?", (_utc_now(), member_ops[art["artifact_id"]]))
+                    conn.execute(
+                        "UPDATE artifacts SET state=?, keep_reason=?, version=version+1, updated_at=? WHERE artifact_id=?",
+                        (art["state"], art["keep_reason"], _utc_now(), art["artifact_id"]),
+                    )
                 return retain("KEEP_CACHE_PREFLIGHT_REFUSED", exc.code)
             except (OSError, jualm.JualmError, executor_platform.PlatformUnavailable) as exc:
                 conn.execute("UPDATE ops SET state='native_unknown', finished_at=? WHERE op_id=?", (_utc_now(), operation_id))
+                for art in managed_artifacts.values():
+                    conn.execute("UPDATE ops SET state='unknown', finished_at=? WHERE op_id=?", (_utc_now(), member_ops[art["artifact_id"]]))
+                    conn.execute(
+                        "UPDATE artifacts SET state='REVIEW', keep_reason='cache_effect_reconcile_required', version=version+1, updated_at=? WHERE artifact_id=?",
+                        (_utc_now(), art["artifact_id"]),
+                    )
                 return {**retain("CACHE_REMOVE_UNVERIFIED", str(exc)), "action_mode": "PERMANENT_DELETE",
                         "operation_id": operation_id, "actual_outcome": "UNKNOWN_EFFECT"}
             avail_after = None
@@ -2373,6 +2562,8 @@ class BuildCacheAdapter:
                 "receipt_id": operation_id.replace("op_", "rcpt_", 1),
                 "operation_id": operation_id,
                 "identity_proof_digest": hashlib.sha256(proof.encode()).hexdigest(),
+                "managed_artifact_ids": sorted(art["artifact_id"] for art in managed_artifacts.values()),
+                "accounting_in_artifacts": True,
                 "policy_rev": policy["policy_rev"],
                 "path": norm,
                 "status": "COLLECTED_BUILD_CACHE",
@@ -2380,12 +2571,18 @@ class BuildCacheAdapter:
                 "actual_outcome": "PERMANENTLY_DELETED",
                 "trash_moved": False,
                 "files_removed": files_rm,
-                "logical_bytes_removed": sz["logical_bytes"],
+                "logical_bytes_removed": logical_bytes,
                 "allocated_bytes_removed": alloc_rm,
                 "free_delta_bytes": (avail_after - avail_before) if (avail_before is not None and avail_after is not None) else None,
                 "causal_reclaim_bytes": None,
             }
             finished_at = _utc_now()
+            for art in managed_artifacts.values():
+                conn.execute("UPDATE ops SET state='completed', finished_at=? WHERE op_id=?", (finished_at, member_ops[art["artifact_id"]]))
+                conn.execute(
+                    "UPDATE artifacts SET state='VERIFIED_REMOVED', version=version+1, updated_at=? WHERE artifact_id=?",
+                    (finished_at, art["artifact_id"]),
+                )
             conn.execute("UPDATE ops SET state='completed', finished_at=? WHERE op_id=?", (finished_at, operation_id))
             conn.execute(
                 "INSERT INTO receipts VALUES(?,?,?,?,?,?,?,?,?)",

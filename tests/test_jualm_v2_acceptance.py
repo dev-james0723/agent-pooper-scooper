@@ -439,7 +439,7 @@ class JualmV2AcceptanceTests(unittest.TestCase):
 
         cres = jualm_adapters.BuildCacheAdapter.discover_caches([proj_root], home=fake_home, stale_hours=24.0)
         by_path = {c["path"]: c for c in cres["caches"]}
-        self.assertEqual(by_path[os.path.join(cold_app, ".next", "cache")]["decision_class"], jualm_intelligence.CLASS_A)
+        self.assertEqual(by_path[os.path.join(cold_app, ".next", "cache")]["decision_class"], jualm_intelligence.CLASS_C)
         self.assertEqual(by_path[hf_dir]["decision_class"], jualm_intelligence.CLASS_D)
         self.assertNotEqual(by_path[npm_dir]["decision_class"], jualm_intelligence.CLASS_A)
 
@@ -626,13 +626,24 @@ class JualmV2AcceptanceTests(unittest.TestCase):
         # AT25, AT34, AT35, AT37, AT38: Sustained multi-cycle closed-loop controller with extreme target pressure
         # Set huge unattainable target (90% of disk) -> critical pressure NEVER weakens safety!
         self.ctrl.set_volume_target("internal", self.root, is_internal=True, target_free_percent=90.0)
-        cache_proj = os.path.join(self.root, "cycle_proj")
+        cache_proj = os.path.join(alloc["scratch_dir"], "cycle_proj")
         c1 = os.path.join(cache_proj, ".next", "cache")
         os.makedirs(c1, exist_ok=True)
         Path(os.path.join(cache_proj, "package.json")).write_text("{}", encoding="utf-8")
         Path(os.path.join(c1, "big.bin")).write_bytes(b"Z" * (2 * 1024 * 1024))  # 2 MiB
         _age_path(os.path.join(c1, "big.bin"), 100.0)
         _age_path(c1, 100.0)
+        registered = self.broker.publish_event(
+            event_type="register", event_id="cycle-cache-register", producer_id="claude-agent",
+            task_id="t-at29", session_id="sess-at29", provider="claude",
+            path=os.path.join(c1, "big.bin"), role="derived", regeneration_ref="fixture:cycle-cache",
+        )
+        for event_type in ("seal", "checkpoint_verified"):
+            self.broker.publish_event(
+                event_type=event_type, event_id="cycle-cache-" + event_type, producer_id="claude-agent",
+                task_id="t-at29", session_id="sess-at29", provider="claude",
+                artifact_id=registered["artifact_id"], stage="cycle-fixture",
+            )
         # Put a protected credential file right next to it -> must NEVER be touched even under critical pressure (AT34)!
         cred = os.path.join(cache_proj, ".env.production")
         Path(cred).write_text("CONFIG_FLAG=preserve\n", encoding="utf-8")
@@ -648,9 +659,10 @@ class JualmV2AcceptanceTests(unittest.TestCase):
             include_archives=False,
             include_docker_cache=False,
             include_enrolled=False,
+            include_managed_scratch=False,
         )
         self.assertFalse(run1["safety_gates_weakened"])
-        self.assertFalse(os.path.exists(c1))
+        self.assertFalse(os.path.exists(c1), run1)
         self.assertTrue(os.path.exists(cred))
         acct = run1["accounting"]
         self.assertGreaterEqual(acct["verified_allocated_bytes_removed"], 2 * 1024 * 1024)
@@ -666,6 +678,7 @@ class JualmV2AcceptanceTests(unittest.TestCase):
             include_archives=False,
             include_docker_cache=False,
             include_enrolled=False,
+            include_managed_scratch=False,
         )
         self.assertEqual(run2["accounting"]["verified_allocated_bytes_removed"], 0)
 

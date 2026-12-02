@@ -575,41 +575,87 @@ def ensure_v2_schema(conn: sqlite3.Connection, *, db_path: str | None = None) ->
     Before upgrading an existing pre-v2.1 database with rows, validates
     ``PRAGMA integrity_check`` and writes an atomic 0600 backup copy once.
     """
+    if db_path is None:
+        # Standalone engines may call this without a broker path. On-disk
+        # migrations still require a backup; only in-memory databases lack one.
+        db_path = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main" and r[2]), None)
     existing_tables = {
         r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     }
     if db_path and "artifacts" in existing_tables and "task_lifecycle" not in existing_tables:
+        stage_bak = None
+        ro_conn = None
         try:
             dst_st = os.lstat(db_path)
-            if stat.S_ISREG(dst_st.st_mode) and not stat.S_ISLNK(dst_st.st_mode) and dst_st.st_size > 0:
-                chk = conn.execute("PRAGMA integrity_check").fetchone()
-                if not chk or str(chk[0]).lower() != "ok":
-                    raise jualm.JualmError("sqlite_pre_migration_integrity_check_failed")
-                bak_path = db_path + ".pre-v21.bak"
-                if not os.path.lexists(bak_path):
-                    stage_bak = f"{bak_path}.tmp-{os.getpid()}"
-                    uri_src = "file:" + urllib.parse.quote(db_path, safe="/") + "?mode=ro"
-                    try:
-                        ro_conn = sqlite3.connect(uri_src, uri=True, timeout=5.0)
-                        bconn = sqlite3.connect(stage_bak, timeout=5.0)
-                        try:
-                            ro_conn.backup(bconn)
-                        finally:
-                            bconn.close()
-                            ro_conn.close()
-                        os.chmod(stage_bak, 0o600)
-                        os.replace(stage_bak, bak_path)
-                    except Exception:
-                        try:
-                            if os.path.lexists(stage_bak):
-                                os.unlink(stage_bak)
-                        except OSError:
-                            pass
-                        raise
+            if not stat.S_ISREG(dst_st.st_mode) or dst_st.st_nlink != 1 or dst_st.st_uid != os.getuid() or dst_st.st_size <= 0:
+                raise jualm.JualmError("sqlite_pre_migration_source_invalid")
+            chk = conn.execute("PRAGMA integrity_check").fetchone()
+            if not chk or str(chk[0]).lower() != "ok":
+                raise jualm.JualmError("sqlite_pre_migration_integrity_check_failed")
+            bak_path = db_path + ".pre-v21.bak"
+            uri_src = "file:" + urllib.parse.quote(db_path, safe="/") + "?mode=ro"
+            ro_conn = sqlite3.connect(uri_src, uri=True, timeout=5.0)
+
+            def dump_digest(database: sqlite3.Connection) -> str:
+                digest = hashlib.sha256()
+                for line in database.iterdump():
+                    digest.update(line.encode("utf-8"))
+                    digest.update(b"\n")
+                return digest.hexdigest()
+
+            def verify_backup(path: str) -> None:
+                bst = os.lstat(path)
+                if (not stat.S_ISREG(bst.st_mode) or bst.st_nlink != 1 or bst.st_uid != os.getuid()
+                        or stat.S_IMODE(bst.st_mode) != 0o600 or bst.st_size <= 0):
+                    raise jualm.JualmError("sqlite_pre_migration_backup_invalid")
+                buri = "file:" + urllib.parse.quote(path, safe="/") + "?mode=ro"
+                backup = sqlite3.connect(buri, uri=True, timeout=5.0)
+                try:
+                    check = backup.execute("PRAGMA integrity_check").fetchone()
+                    if not check or str(check[0]).lower() != "ok":
+                        raise jualm.JualmError("sqlite_pre_migration_backup_integrity_failed")
+                    if dump_digest(backup) != dump_digest(ro_conn):
+                        raise jualm.JualmError("sqlite_pre_migration_backup_does_not_match_source")
+                finally:
+                    backup.close()
+
+            if os.path.lexists(bak_path):
+                verify_backup(bak_path)
+            else:
+                stage_bak = bak_path + ".tmp-" + uuid.uuid4().hex
+                stage_fd = os.open(stage_bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                os.close(stage_fd)
+                bconn = sqlite3.connect(stage_bak, timeout=5.0)
+                try:
+                    ro_conn.backup(bconn)
+                finally:
+                    bconn.close()
+                os.chmod(stage_bak, 0o600)
+                verify_backup(stage_bak)
+                with open(stage_bak, "rb") as saved:
+                    os.fsync(saved.fileno())
+                # Publish without replacing an existing backup or following a link.
+                os.link(stage_bak, bak_path, follow_symlinks=False)
+                os.unlink(stage_bak)
+                stage_bak = None
+                pfd, _ = disk._open_parent(bak_path)
+                try:
+                    executor_platform.sync_directory(pfd)
+                finally:
+                    os.close(pfd)
+                verify_backup(bak_path)
         except jualm.JualmError:
             raise
-        except OSError:
-            pass
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            raise jualm.JualmError("sqlite_pre_migration_backup_failed", type(exc).__name__) from exc
+        finally:
+            if ro_conn is not None:
+                ro_conn.close()
+            if stage_bak is not None:
+                try:
+                    os.unlink(stage_bak)
+                except OSError:
+                    pass
 
     for stmt in _SCHEMA_V2_STATEMENTS:
         conn.execute(stmt)

@@ -591,7 +591,13 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
     # PSI-T11: Build cache lease protection, warm floor & permanent delete
     # ------------------------------------------------------------------
     def _make_cold_project_cache(self) -> tuple[str, str, str]:
-        proj = os.path.join(self.root, "next-proj")
+        managed_root = os.path.join(self.root, "cache-managed")
+        root = self.broker.grant_root(managed_root, label="cache-fixture")
+        self.broker.run_root_canary(root["root_id"])
+        allocated = self.broker.allocate_task_scratch(
+            task_id="cache-task", session_id="cache-session", producer_id="cache-producer", provider="aps",
+        )
+        proj = allocated["scratch_dir"]
         cache = os.path.join(proj, ".next", "cache")
         os.makedirs(cache, exist_ok=True)
         Path(os.path.join(proj, "package.json")).write_text("{}", encoding="utf-8")
@@ -599,6 +605,17 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         Path(cfile).write_bytes(b"b" * 16384)
         _age_path(cfile, 120.0)
         _age_path(cache, 120.0)
+        registered = self.broker.publish_event(
+            event_type="register", event_id="cache-register", producer_id="cache-producer",
+            task_id="cache-task", session_id="cache-session", provider="aps",
+            path=cfile, role="derived", regeneration_ref="fixture-build:deterministic-cache",
+        )
+        for event_type in ("seal", "checkpoint_verified"):
+            self.broker.publish_event(
+                event_type=event_type, event_id="cache-" + event_type, producer_id="cache-producer",
+                task_id="cache-task", session_id="cache-session", provider="aps",
+                artifact_id=registered["artifact_id"], stage="cache-fixture",
+            )
         return proj, cache, cfile
 
     def test_psi_t11_cache_lease_protection_and_permanent_delete(self) -> None:
@@ -915,14 +932,12 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         r_c = self.ctrl.optimize_media_evidence(media, manifest_path=manifest, coverage_map={}, output_dir=out_dir)
         self.assertEqual(r_c["status"], "KEEP_MISSING_COVERAGE_MAP")
 
-        r_ok = self.ctrl.optimize_media_evidence(media, manifest_path=manifest, coverage_map={"frames": [1, 2]}, output_dir=out_dir)
-        self.assertEqual(r_ok["status"], "COLLECTED_MEDIA_LOSSLESS")
-        self.assertEqual(r_ok["action_mode"], "PERMANENT_DELETE")
-        self.assertEqual(r_ok["actual_outcome"], "PERMANENTLY_DELETED")
-        self.assertEqual(r_ok["roundtrip_sha256"], src_sha)
-        self.assertFalse(os.path.exists(media))
-        with gzip.open(r_ok["compressed_path"], "rb") as gz:
-            self.assertEqual(gz.read(), raw_payload)
+        os.makedirs(out_dir)
+        r_unregistered = self.ctrl.optimize_media_evidence(media, manifest_path=manifest, coverage_map={"frames": [1, 2]}, output_dir=out_dir)
+        self.assertEqual(r_unregistered["status"], "KEEP_MANAGED_DISPOSABLE_PROOF_REQUIRED")
+        self.assertEqual(r_unregistered["actual_outcome"], "RETAINED")
+        self.assertEqual(hashlib.sha256(Path(media).read_bytes()).hexdigest(), src_sha)
+        self.assertEqual(os.listdir(out_dir), [])
 
     # ------------------------------------------------------------------
     # PSI-T17: Quota/crash vs expired heartbeat vs abandon_authorized
