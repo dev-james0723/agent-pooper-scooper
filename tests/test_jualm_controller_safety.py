@@ -286,8 +286,10 @@ class ControllerSafetyTests(unittest.TestCase):
     def test_media_namespace_failure_is_unknown_and_preserves_verified_output(self):
         path, aid, _ = self.artifact()
         args = self.media_args()
-        with mock.patch.object(executor_platform, "sync_directory", side_effect=[None, OSError("sync failed")]):
+        with mock.patch.object(self.ctrl.enrollment, "_is_path_open_by_process", return_value=False) as readers, \
+             mock.patch.object(executor_platform, "sync_directory", side_effect=[None, OSError("sync failed")]):
             result = self.ctrl.optimize_media_evidence(str(path), **args)
+        readers.assert_called_once_with(str(path), own_fd=mock.ANY)
         self.assertEqual(result["actual_outcome"], "UNKNOWN_EFFECT", result)
         self.assertEqual(result["logical_bytes_removed"], 0)
         self.assertTrue((Path(args["output_dir"]) / (path.name + ".gz")).exists())
