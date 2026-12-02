@@ -1047,10 +1047,11 @@ class StorageTargetController:
                             "path": f"colima://{prof['profile']}/build-cache",
                             "profile": prof["profile"],
                             "is_internal": True,
-                            "decision_class": CLASS_A,
-                            "logical_bytes": bc_bytes,
-                            "allocated_bytes": bc_bytes,
-                            "expected_physical_bytes": bc_bytes,
+                            "decision_class": prof.get("build_cache_decision_class", CLASS_D),
+                            "logical_bytes": 0,
+                            "allocated_bytes": 0,
+                            "expected_physical_bytes": 0,
+                            "guest_reclaimable_bytes": bc_bytes,
                             "regen_cost_score": 0.2,
                             "risk_score": 0.05,
                             "detail": prof,
@@ -1164,7 +1165,7 @@ class StorageTargetController:
                     "actual_outcome": "RETAINED" if execute else "CANDIDATE_ONLY",
                     "allocated_bytes_removed": 0,
                     "logical_bytes_removed": 0,
-                    "guest_reclaimable_bytes": opp["detail"].get("docker", {}).get("build_cache_reclaimable_bytes", 0),
+                    "guest_reclaimable_bytes": opp["guest_reclaimable_bytes"],
                 }
             else:
                 continue

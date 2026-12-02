@@ -584,6 +584,8 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         actions = [action for action in result["actions"] if action["adapter"] == "docker_build_cache"]
         self.assertEqual(len(actions), 1)
         self.assertIn(actions[0]["actual_outcome"], ("CANDIDATE_ONLY", "RETAINED"))
+        self.assertEqual(actions[0]["priority_score"], 0)
+        self.assertEqual(actions[0]["guest_reclaimable_bytes"], 4096)
 
     # ------------------------------------------------------------------
     # PSI-T11: Build cache lease protection, warm floor & permanent delete
