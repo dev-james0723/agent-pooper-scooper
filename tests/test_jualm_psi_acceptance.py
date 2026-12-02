@@ -827,6 +827,34 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         self.assertEqual(result["actual_outcome"], "RETAINED", result)
         self.assertEqual(Path(cfile).read_bytes(), b"new output")
 
+    def test_cache_cleanup_retains_when_process_snapshot_warns_at_the_fence(self) -> None:
+        proj, cache, cfile = self._make_cold_project_cache()
+        self.ctrl.set_category_policy(
+            "build_caches", mode="auto_eligible", collection_mode="permanent_delete", allowed_roots=[proj],
+        )
+        clean_ps = subprocess.CompletedProcess(["ps"], 0, "fixture idle\n", "")
+        clean_lsof = subprocess.CompletedProcess(["lsof"], 0, "p1\nn/fixture\n", "")
+        warned_ps = subprocess.CompletedProcess(["ps"], 0, clean_ps.stdout, "ps: incomplete process list\n")
+        warned_lsof = subprocess.CompletedProcess(["lsof"], 0, clean_lsof.stdout, "lsof: incomplete process list\n")
+        for final_snapshot in ((warned_ps, clean_lsof), (clean_ps, warned_lsof)):
+            with self.subTest(warnings=[result.stderr for result in final_snapshot]):
+                with (
+                    mock.patch.object(jualm_adapters.shutil, "which", return_value="/usr/sbin/lsof"),
+                    mock.patch.object(jualm_adapters, "_run", side_effect=[clean_ps, clean_lsof, *final_snapshot]) as run,
+                    mock.patch.object(
+                        jualm_adapters, "_cache_open_file_blocker",
+                        side_effect=AssertionError("incomplete process inspection must stop before removal"),
+                    ) as open_files,
+                ):
+                    result = jualm_adapters.BuildCacheAdapter.collect_cache(cache, stale_hours=24.0, broker=self.broker)
+
+                self.assertEqual(run.call_count, 4)
+                open_files.assert_not_called()
+                self.assertEqual(result["status"], "KEEP_CACHE_PROCESS_INSPECTION_UNVERIFIED", result)
+                self.assertEqual(result["actual_outcome"], "RETAINED")
+                self.assertEqual(result["allocated_bytes_removed"], 0)
+                self.assertEqual(Path(cfile).read_bytes(), b"b" * 16384)
+
     def test_cache_cleanup_rechecks_new_project_process_after_scan(self) -> None:
         proj, cache, cfile = self._make_cold_project_cache()
         self.ctrl.set_category_policy(

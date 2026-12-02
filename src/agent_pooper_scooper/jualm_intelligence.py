@@ -1665,7 +1665,11 @@ class LegacyEnrollmentBroker:
                             )
                             if recovery_id:
                                 conn.execute("UPDATE recovery_records SET state='retained_pre_unlink' WHERE recovery_id=?", (recovery_id,))
-                            return {"enrollment_id": enrollment_id, "status": "SKIPPED_PAUSED_PRE_UNLINK",
+                            status = (
+                                "SKIPPED_PAUSED_PRE_UNLINK" if mid_gpause or mid_vpause
+                                else "KEEP_PRE_UNLINK_FENCE_CHANGED"
+                            )
+                            return {"enrollment_id": enrollment_id, "status": status,
                                     "reason": reason_mid, "action_mode": "NONE", "actual_outcome": "RETAINED",
                                     "policy_rev": pol_rev, "removed_bytes": 0}
 

@@ -145,8 +145,9 @@ def _run_git(repo_dir: str, git_args: list[str], *, timeout: float = 15.0) -> su
 
 
 def _live_process_snapshot_with_status(*, include_lsof: bool = True, deadline_monotonic: float | None = None) -> tuple[set[str], str, bool]:
-    """Capture active process args, CWDs, and whether lsof inspection completed cleanly."""
+    """Return process evidence and whether every requested inspection completed cleanly."""
     live_args = ""
+    ps_complete = False
     cwds: set[str] = set()
     lsof_complete = not include_lsof
     def remaining(cap):
@@ -157,6 +158,7 @@ def _live_process_snapshot_with_status(*, include_lsof: bool = True, deadline_mo
         r = _run(["/bin/ps", "-axo", "args"], timeout=remaining(5.0))
         if r.returncode == 0:
             live_args = r.stdout
+            ps_complete = bool(live_args.strip()) and not r.stderr.strip()
     except (OSError, subprocess.SubprocessError):
         pass
     if include_lsof:
@@ -167,7 +169,7 @@ def _live_process_snapshot_with_status(*, include_lsof: bool = True, deadline_mo
             try:
                 r = _run([lsof_bin, "-nP", "-d", "cwd", "-Fn"], timeout=remaining(8.0))
                 if r.returncode in (0, 1):
-                    lsof_complete = True
+                    lsof_complete = not r.stderr.strip()
                     for line in r.stdout.splitlines():
                         if line.startswith("n/"):
                             cwds.add(os.path.normpath(line[1:]))
@@ -175,7 +177,7 @@ def _live_process_snapshot_with_status(*, include_lsof: bool = True, deadline_mo
                 lsof_complete = False
         else:
             lsof_complete = False
-    return cwds, live_args, lsof_complete
+    return cwds, live_args, ps_complete and lsof_complete
 
 
 def _live_process_snapshot(*, include_lsof: bool = True, deadline_monotonic: float | None = None) -> tuple[set[str], str]:
