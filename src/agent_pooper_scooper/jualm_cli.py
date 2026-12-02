@@ -250,6 +250,8 @@ def _run(args) -> int:
                         min_stale_hours=args.min_stale_hours,
                         require_recovery_copy=args.require_recovery_copy,
                         max_batch_bytes=args.max_batch_bytes,
+                        collection_mode=getattr(args, "collection_mode", None),
+                        policy_rev=getattr(args, "policy_rev", None),
                     )
                 )
             if pact == "set-volume-target":
@@ -301,6 +303,118 @@ def _run(args) -> int:
         if act == "bridge-export":
             ctrl = jualm_controller.StorageTargetController(broker)
             return _emit(ctrl.export_fileroom_bridge(redact_paths=bool(args.redact_paths)))
+
+        if act == "task-event":
+            if args.evaluate_liveness:
+                return _emit(broker.evaluate_task_liveness(args.task_id, stale_heartbeat_seconds=args.stale_seconds))
+            return _emit(
+                broker.publish_task_lifecycle_event(
+                    task_id=args.task_id,
+                    provider=args.provider,
+                    event_kind=args.event_kind,
+                    generation=args.generation,
+                    event_seq=args.sequence,
+                    resume_checkpoint_ref=args.resume_checkpoint_ref or "",
+                    evidence_digest=args.evidence_digest or "",
+                    policy_rev=args.policy_rev,
+                )
+            )
+
+        if act == "reserve":
+            ctrl = jualm_controller.StorageTargetController(broker)
+            if args.reserve_action == "acquire":
+                return _emit(
+                    ctrl.reserve_storage(
+                        task_id=args.task_id,
+                        session_id=args.session_id or "",
+                        volume_path=args.volume_path,
+                        requested_bytes=args.requested_bytes,
+                        margin_bytes=args.margin_bytes,
+                        generation=args.generation,
+                        expected_uuid=args.expected_uuid,
+                        require_external=bool(args.require_external),
+                    )
+                )
+            if args.reserve_action == "adjust":
+                return _emit(ctrl.adjust_reservation(args.reservation_id, committed_bytes=args.committed_bytes))
+            if args.reserve_action == "release":
+                return _emit(ctrl.release_reservation(args.reservation_id))
+            if args.reserve_action == "summary":
+                return _emit(ctrl.get_reservation_summary(args.volume_uuid))
+            return 2
+
+        if act == "forecast":
+            ctrl = jualm_controller.StorageTargetController(broker)
+            if args.record:
+                ctrl.record_pressure_sample(volume_path=args.volume_path, volume_key=args.volume_key)
+            return _emit(ctrl.forecast_pressure(volume_path=args.volume_path, volume_key=args.volume_key, horizon_seconds=args.horizon_seconds))
+
+        if act == "worktree-retire":
+            if args.wt_action == "bind":
+                return _emit(
+                    jualm_adapters.GitWorktreeAdapter.bind_worktree(
+                        broker,
+                        worktree_path=args.path,
+                        task_id=args.task_id,
+                        session_id=args.session_id or "",
+                        generation=args.generation,
+                        retirement_intent=not args.no_intent,
+                        durable_archival_proof=args.archival_proof or "",
+                        policy_rev=args.policy_rev,
+                    )
+                )
+            opr = set(args.open_pr_branch or []) if args.open_pr_state_verified else None
+            if args.wt_action == "evaluate":
+                return _emit(
+                    jualm_adapters.GitWorktreeAdapter.evaluate_retirement(
+                        broker,
+                        args.worktree_id,
+                        open_pr_branches=opr,
+                        durable_archival_proof=args.archival_proof or "",
+                        stale_hours=args.stale_hours,
+                    )
+                )
+            if args.wt_action == "execute":
+                return _emit(
+                    jualm_adapters.GitWorktreeAdapter.execute_retirement(
+                        broker,
+                        worktree_id=args.worktree_id,
+                        open_pr_branches=opr,
+                        durable_archival_proof=args.archival_proof or "",
+                        stale_hours=args.stale_hours,
+                    )
+                )
+            if args.wt_action == "restore":
+                return _emit(jualm_adapters.GitWorktreeAdapter.restore_retired_worktree(manifest_path=args.manifest_path, dest_path=args.dest_path))
+            return 2
+
+        if act == "cache-lease":
+            if args.cl_action == "acquire":
+                return _emit(
+                    jualm_adapters.BuildCacheAdapter.acquire_cache_lease(
+                        broker,
+                        cache_path=args.cache_path,
+                        task_id=args.task_id,
+                        lockfile_sha=args.lockfile_sha or "",
+                        abi_key=args.abi_key or "",
+                    )
+                )
+            if args.cl_action == "release":
+                return _emit(jualm_adapters.BuildCacheAdapter.release_cache_lease(broker, args.lease_id))
+            return 2
+
+        if act == "media-optimize":
+            ctrl = jualm_controller.StorageTargetController(broker)
+            cov = json.loads(args.coverage_json)
+            return _emit(
+                ctrl.optimize_media_evidence(
+                    args.path,
+                    manifest_path=args.manifest_path,
+                    coverage_map=cov,
+                    output_dir=args.output_dir,
+                    dry_run=bool(args.dry_run),
+                )
+            )
 
         return 2
     except (jualm.JualmError, cleanup_classifier.ClassifierRefused) as exc:
@@ -485,6 +599,8 @@ def add_commands(commands) -> None:
     pcat.add_argument("--min-stale-hours", type=float)
     pcat.add_argument("--require-recovery-copy", action=argparse.BooleanOptionalAction, default=None)
     pcat.add_argument("--max-batch-bytes", type=int)
+    pcat.add_argument("--collection-mode", choices=("permanent_delete", "recovery_copy_then_delete", "review_only", "quarantine_exception", "disabled"))
+    pcat.add_argument("--policy-rev", type=int)
 
     pvol = add_state(pol_sub.add_parser("set-volume-target", help="set per-volume free-space target"))
     pvol.add_argument("--volume-key", required=True)
@@ -522,5 +638,92 @@ def add_commands(commands) -> None:
     add_state(sub.add_parser("accounting", help="report 13-metric physical storage accounting & net benefit"))
     add_state(sub.add_parser("compact", help="compact JUALM SQLite DB, WAL, and historical records"))
 
-    be = add_state(sub.add_parser("bridge-export", help="export unified JUALM 2.0 snapshot for File Room Storage Guardian"))
+    be = add_state(sub.add_parser("bridge-export", help="export unified JUALM 2.0/2.1 snapshot for File Room Storage Guardian"))
     be.add_argument("--redact-paths", "--redact", dest="redact_paths", action="store_true")
+
+    te = add_state(sub.add_parser("task-event", help="publish or evaluate fenced task lifecycle event"))
+    te.add_argument("--task-id", required=True)
+    te.add_argument("--provider", choices=jualm.PROVIDERS, default="other")
+    te.add_argument("--event-kind", default="heartbeat")
+    te.add_argument("--generation", type=int, default=1)
+    te.add_argument("--sequence", type=int)
+    te.add_argument("--resume-checkpoint-ref")
+    te.add_argument("--evidence-digest")
+    te.add_argument("--policy-rev", type=int, default=1)
+    te.add_argument("--evaluate-liveness", action="store_true")
+    te.add_argument("--stale-seconds", type=float, default=300.0)
+
+    rsv = sub.add_parser("reserve", help="atomic per-agent storage reservation admission & tracking")
+    rsv_sub = rsv.add_subparsers(dest="reserve_action", required=True)
+    ra = add_state(rsv_sub.add_parser("acquire", help="reserve capacity on verified volume"))
+    ra.add_argument("--task-id", required=True)
+    ra.add_argument("--session-id")
+    ra.add_argument("--volume-path", required=True)
+    ra.add_argument("--requested-bytes", type=int, required=True)
+    ra.add_argument("--margin-bytes", type=int, default=0)
+    ra.add_argument("--generation", type=int, default=1)
+    ra.add_argument("--expected-uuid")
+    ra.add_argument("--require-external", action="store_true")
+
+    rj = add_state(rsv_sub.add_parser("adjust", help="record committed bytes against active reservation"))
+    rj.add_argument("--reservation-id", required=True)
+    rj.add_argument("--committed-bytes", type=int, required=True)
+
+    rl = add_state(rsv_sub.add_parser("release", help="release reservation after terminal state"))
+    rl.add_argument("--reservation-id", required=True)
+
+    rs_sum = add_state(rsv_sub.add_parser("summary", help="summarize active storage reservations"))
+    rs_sum.add_argument("--volume-uuid")
+
+    fc = add_state(sub.add_parser("forecast", help="sample and forecast short-term volume storage pressure"))
+    fc.add_argument("--volume-path", default="/")
+    fc.add_argument("--volume-key", default="internal")
+    fc.add_argument("--horizon-seconds", type=int, default=1800)
+    fc.add_argument("--record", action="store_true")
+
+    wtr = sub.add_parser("worktree-retire", help="cooperative fenced git worktree retirement & deterministic restore")
+    wtr_sub = wtr.add_subparsers(dest="wt_action", required=True)
+    wb = add_state(wtr_sub.add_parser("bind", help="bind cooperative worktree identity & retirement intent"))
+    wb.add_argument("--path", required=True)
+    wb.add_argument("--task-id", required=True)
+    wb.add_argument("--session-id")
+    wb.add_argument("--generation", type=int, default=1)
+    wb.add_argument("--no-intent", action="store_true")
+    wb.add_argument("--archival-proof")
+    wb.add_argument("--policy-rev", type=int, default=1)
+
+    we = add_state(wtr_sub.add_parser("evaluate", help="evaluate cooperative worktree retirement gates"))
+    we.add_argument("--worktree-id", required=True)
+    we.add_argument("--open-pr-state-verified", action="store_true")
+    we.add_argument("--open-pr-branch", action="append")
+    we.add_argument("--archival-proof")
+    we.add_argument("--stale-hours", type=float, default=0.0)
+
+    wx = add_state(wtr_sub.add_parser("execute", help="permanently retire eligible cooperative worktree via native git"))
+    wx.add_argument("--worktree-id", required=True)
+    wx.add_argument("--open-pr-state-verified", action="store_true")
+    wx.add_argument("--open-pr-branch", action="append")
+    wx.add_argument("--archival-proof")
+    wx.add_argument("--stale-hours", type=float, default=0.0)
+
+    wrs = add_state(wtr_sub.add_parser("restore", help="restore retired clean worktree from external manifest"))
+    wrs.add_argument("--manifest-path", required=True)
+    wrs.add_argument("--dest-path")
+
+    cl = sub.add_parser("cache-lease", help="manage build/dependency cache reuse leases")
+    cl_sub = cl.add_subparsers(dest="cl_action", required=True)
+    cla = add_state(cl_sub.add_parser("acquire", help="acquire lease protecting active cache directory"))
+    cla.add_argument("--cache-path", required=True)
+    cla.add_argument("--task-id", required=True)
+    cla.add_argument("--lockfile-sha")
+    cla.add_argument("--abi-key")
+
+    clr = add_state(cl_sub.add_parser("release", help="release cache lease"))
+    clr.add_argument("--lease-id", required=True)
+
+    mo = add_state(sub.add_parser("media-optimize", help="losslessly archive verified disposable media with SHA-256 check"))
+    mo.add_argument("--path", required=True)
+    mo.add_argument("--manifest-path", required=True)
+    mo.add_argument("--coverage-json", required=True)
+    mo.add_argument("--output-dir", required=True)
+    mo.add_argument("--dry-run", action="store_true")

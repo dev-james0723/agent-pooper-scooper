@@ -10,6 +10,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+from unittest import mock
 import zipfile
 
 from agent_pooper_scooper import (
@@ -381,6 +382,8 @@ class JualmV2AcceptanceTests(unittest.TestCase):
             if argv[:3] == ["docker", "volume", "ls"]:
                 out = json.dumps({"Name": "postgres_prod_data", "Driver": "local"})
                 return subprocess.CompletedProcess(argv, 0, out, "")
+            if argv[:2] == ["docker", "ps"]:
+                return subprocess.CompletedProcess(argv, 0, "", "")
             if argv[:3] == ["docker", "builder", "prune"]:
                 return subprocess.CompletedProcess(argv, 0, "Total: 3.2GB\n", "")
             return subprocess.CompletedProcess(argv, 1, "", "unexpected")
@@ -634,7 +637,10 @@ class JualmV2AcceptanceTests(unittest.TestCase):
         cred = os.path.join(cache_proj, ".env.production")
         Path(cred).write_text("CONFIG_FLAG=preserve\n", encoding="utf-8")
 
-        self.ctrl.set_category_policy("build_caches", mode="auto_eligible", allowed_roots=[cache_proj], min_stale_hours=24.0)
+        self.ctrl.set_category_policy(
+            "build_caches", mode="auto_eligible", collection_mode="permanent_delete",
+            allowed_roots=[cache_proj], min_stale_hours=24.0,
+        )
         run1 = self.ctrl.run_cycle(
             execute=True,
             search_roots=[cache_proj],
@@ -843,18 +849,13 @@ class JualmV2AcceptanceTests(unittest.TestCase):
         lock_dir = os.path.join(self.root, "ext_lock", "m3max-continuous-migration")
         os.makedirs(lock_dir, mode=0o700, exist_ok=True)
         lock_file = os.path.join(lock_dir, "writer.lock")
-        with open(lock_file, "w+", encoding="utf-8") as lfh:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            try:
-                orig = self.broker._external_writer_lock_paths
-                self.broker._external_writer_lock_paths = lambda: (lock_file,)
+        with mock.patch.object(self.broker, "_external_writer_lock_paths", return_value=(lock_file,)):
+            with open(lock_file, "w+", encoding="utf-8") as lfh:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 res = self.broker.run_background_maintenance()
                 self.assertEqual(res["status"], "deferred_external_writer_lock")
                 self.assertEqual(res["lock_owner"], "m3max-continuous-migration")
-            finally:
-                self.broker._external_writer_lock_paths = orig
-                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
-        res_ok = self.broker.run_background_maintenance()
+            res_ok = self.broker.run_background_maintenance()
         self.assertNotIn("status", res_ok)
 
 

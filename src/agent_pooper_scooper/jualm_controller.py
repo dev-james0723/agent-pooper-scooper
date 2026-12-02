@@ -213,9 +213,13 @@ class StorageTargetController:
         min_stale_hours: float | None = None,
         require_recovery_copy: bool | None = None,
         max_batch_bytes: int | None = None,
+        collection_mode: str | None = None,
+        policy_rev: int | None = None,
     ) -> dict:
         if mode not in ("auto_eligible", "review_only", "disabled", "protected_archive_only"):
             raise jualm.JualmError("invalid_policy_mode", mode)
+        if collection_mode is not None and collection_mode not in ("permanent_delete", "recovery_copy_then_delete", "quarantine_only", "disabled"):
+            raise jualm.JualmError("invalid_collection_mode", collection_mode)
         now = _utc_now()
         with self.broker._tx() as conn:
             jualm_discovery.ensure_v2_schema(conn)
@@ -226,15 +230,32 @@ class StorageTargetController:
                 else (json.loads(prev["allowed_roots_json"]) if prev else [])
             )
             eff_stale = float(min_stale_hours) if min_stale_hours is not None else (float(prev["min_stale_hours"]) if prev else 24.0)
-            eff_rec = int(require_recovery_copy) if require_recovery_copy is not None else (int(prev["require_recovery_copy"]) if prev else 0)
             eff_max = int(max_batch_bytes) if max_batch_bytes is not None else (int(prev["max_batch_bytes"]) if prev else 10 * 1024**3)
+            default_cm = jualm_discovery.DEFAULT_CATEGORY_POLICIES.get(category, {}).get(
+                "collection_mode", "recovery_copy_then_delete",
+            )
+            if collection_mode is not None:
+                eff_cm = collection_mode
+                eff_rec = (
+                    int(require_recovery_copy)
+                    if require_recovery_copy is not None
+                    else (1 if collection_mode == "recovery_copy_then_delete" else 0)
+                )
+            elif require_recovery_copy is not None:
+                eff_rec = int(require_recovery_copy)
+                eff_cm = "recovery_copy_then_delete" if eff_rec else "permanent_delete"
+            else:
+                eff_rec = int(prev["require_recovery_copy"]) if prev else (1 if default_cm == "recovery_copy_then_delete" else 0)
+                eff_cm = (dict(prev).get("collection_mode") if prev else None) or default_cm
+            eff_rev = int(policy_rev) if policy_rev is not None else ((int(dict(prev).get("policy_rev") or 1) + 1) if prev else 1)
             conn.execute(
                 "INSERT INTO category_policies(category,mode,allowed_roots_json,min_stale_hours,"
-                "require_recovery_copy,max_batch_bytes,updated_at) VALUES(?,?,?,?,?,?,?) "
+                "require_recovery_copy,max_batch_bytes,collection_mode,policy_rev,updated_at) VALUES(?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(category) DO UPDATE SET mode=excluded.mode, allowed_roots_json=excluded.allowed_roots_json,"
                 "min_stale_hours=excluded.min_stale_hours, require_recovery_copy=excluded.require_recovery_copy,"
-                "max_batch_bytes=excluded.max_batch_bytes, updated_at=excluded.updated_at",
-                (category, mode, _json_dumps(eff_roots), eff_stale, eff_rec, eff_max, now),
+                "max_batch_bytes=excluded.max_batch_bytes, collection_mode=excluded.collection_mode,"
+                "policy_rev=excluded.policy_rev, updated_at=excluded.updated_at",
+                (category, mode, _json_dumps(eff_roots), eff_stale, eff_rec, eff_max, eff_cm, eff_rev, now),
             )
             row = dict(conn.execute("SELECT * FROM category_policies WHERE category=?", (category,)).fetchone())
             row["allowed_roots"] = json.loads(row.pop("allowed_roots_json"))
@@ -277,6 +298,415 @@ class StorageTargetController:
             jualm_discovery.ensure_v2_schema(conn)
             cur = conn.execute("DELETE FROM protected_exclusions WHERE path=?", (norm,))
             return {"removed": cur.rowcount, "path": norm}
+
+    # ------------------------------------------------------------------
+    # PSI-07/08/09/10: External Verification, Atomic Reservations, Forecast & Media
+    # ------------------------------------------------------------------
+    def verify_external_destination(
+        self,
+        mount_path: str,
+        *,
+        expected_uuid: str | None = None,
+        required_bytes: int = 0,
+        require_separate_from_internal: bool = False,
+    ) -> dict:
+        """Verify external mount identity, writability, non-bare-mount and physical headroom."""
+        norm = os.path.normpath(os.path.abspath(mount_path))
+        if not os.path.isdir(norm) or os.path.islink(norm):
+            return {"eligible": False, "reason": "destination_missing_or_symlink", "mount_path": norm, "never_spill_to_internal": True}
+        internal_ref = "/System/Volumes/Data" if os.path.isdir("/System/Volumes/Data") else "/"
+        try:
+            st = os.lstat(norm)
+            int_st = os.lstat(internal_ref)
+        except OSError as exc:
+            return {"eligible": False, "reason": f"stat_failed:{exc}", "mount_path": norm, "never_spill_to_internal": True}
+        if require_separate_from_internal and int(st.st_dev) == int(int_st.st_dev) and not os.path.ismount(norm):
+            return {"eligible": False, "reason": "bare_unmounted_directory_on_internal_volume", "mount_path": norm, "never_spill_to_internal": True}
+        vol_uuid = jualm_discovery.get_volume_uuid(norm, refresh=True)
+        if expected_uuid and vol_uuid != expected_uuid:
+            return {"eligible": False, "reason": f"volume_uuid_mismatch:{vol_uuid}!={expected_uuid}", "mount_path": norm, "volume_uuid": vol_uuid, "never_spill_to_internal": True}
+        try:
+            vfs = os.statvfs(norm)
+            if getattr(os, "ST_RDONLY", None) is not None and (vfs.f_flag & os.ST_RDONLY):
+                return {"eligible": False, "reason": "destination_read_only_mount", "mount_path": norm, "volume_uuid": vol_uuid, "never_spill_to_internal": True}
+            if not os.access(norm, os.W_OK):
+                return {"eligible": False, "reason": "destination_not_writable", "mount_path": norm, "volume_uuid": vol_uuid, "never_spill_to_internal": True}
+            avail = int(vfs.f_bavail * vfs.f_frsize)
+        except OSError as exc:
+            return {"eligible": False, "reason": f"statvfs_failed:{exc}", "mount_path": norm, "volume_uuid": vol_uuid, "never_spill_to_internal": True}
+        if avail < max(0, int(required_bytes)):
+            return {"eligible": False, "reason": f"insufficient_destination_headroom:{avail}<{required_bytes}", "mount_path": norm, "volume_uuid": vol_uuid, "available_bytes": avail, "never_spill_to_internal": True}
+        return {
+            "eligible": True,
+            "reason": "verified_external_destination",
+            "mount_path": norm,
+            "volume_uuid": vol_uuid,
+            "dev": int(st.st_dev),
+            "available_bytes": avail,
+            "writable": True,
+            "never_spill_to_internal": True,
+        }
+
+    def reserve_storage(
+        self,
+        *,
+        task_id: str,
+        volume_path: str,
+        requested_bytes: int,
+        margin_bytes: int = 0,
+        session_id: str = "",
+        generation: int = 1,
+        expected_uuid: str | None = None,
+        require_external: bool = False,
+        ttl_seconds: int = 3600,
+    ) -> dict:
+        """Atomically admit & reserve future storage capacity across concurrent tasks."""
+        if requested_bytes < 0 or margin_bytes < 0:
+            raise jualm.JualmError("invalid_reservation_bytes")
+        dest = self.verify_external_destination(
+            volume_path,
+            expected_uuid=expected_uuid,
+            required_bytes=int(requested_bytes) + int(margin_bytes),
+            require_separate_from_internal=require_external,
+        )
+        if not dest.get("eligible"):
+            return {"admitted": False, "reason": dest.get("reason", "destination_ineligible"), "destination": dest, "never_spill_to_internal": True}
+
+        vol_uuid = dest["volume_uuid"]
+        avail = int(dest["available_bytes"])
+        need = int(requested_bytes) + int(margin_bytes)
+        now_ts = time.time()
+        now_iso = _utc_now()
+        rid = "res_" + uuid.uuid4().hex[:16]
+        with self.broker._tx() as conn:
+            jualm_discovery.ensure_v2_schema(conn)
+            outstanding = conn.execute(
+                "SELECT COALESCE(SUM(MAX(0, (requested_bytes + margin_bytes) - committed_bytes)), 0) AS rem "
+                "FROM storage_reservation WHERE volume_uuid=? AND state IN ('RESERVED','ADJUSTED')",
+                (vol_uuid,),
+            ).fetchone()["rem"]
+            effective_avail = max(0, avail - int(outstanding or 0))
+            if need > effective_avail:
+                return {
+                    "admitted": False,
+                    "reason": f"insufficient_available_after_reservations:{effective_avail}<{need}",
+                    "volume_uuid": vol_uuid,
+                    "available_bytes": avail,
+                    "outstanding_reserved_bytes": int(outstanding or 0),
+                    "effective_available_bytes": effective_avail,
+                    "never_spill_to_internal": True,
+                }
+            conn.execute(
+                "INSERT INTO storage_reservation("
+                "reservation_id,task_id,session_id,generation,volume_uuid,mount_path,"
+                "requested_bytes,margin_bytes,committed_bytes,state,expires_at,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,0,'RESERVED',?,?,?)",
+                (
+                    rid, task_id, session_id, int(generation), vol_uuid, dest["mount_path"],
+                    int(requested_bytes), int(margin_bytes), now_ts + max(60, int(ttl_seconds)), now_iso, now_iso,
+                ),
+            )
+            row = dict(conn.execute("SELECT * FROM storage_reservation WHERE reservation_id=?", (rid,)).fetchone())
+        row["admitted"] = True
+        row["effective_available_after_bytes"] = effective_avail - need
+        return row
+
+    def adjust_reservation(self, reservation_id: str, *, committed_bytes: int, generation: int | None = None) -> dict:
+        if committed_bytes < 0:
+            raise jualm.JualmError("invalid_committed_bytes")
+        with self.broker._tx() as conn:
+            jualm_discovery.ensure_v2_schema(conn)
+            cur = conn.execute("SELECT * FROM storage_reservation WHERE reservation_id=?", (reservation_id,)).fetchone()
+            if cur is None:
+                raise jualm.JualmError("unknown_reservation", reservation_id)
+            if cur["state"] not in ("RESERVED", "ADJUSTED"):
+                raise jualm.JualmError("reservation_not_active", cur["state"])
+            if generation is not None and int(cur["generation"]) != int(generation):
+                raise jualm.JualmError("reservation_generation_mismatch")
+            total_cap = int(cur["requested_bytes"]) + int(cur["margin_bytes"])
+            new_committed = min(total_cap, max(int(cur["committed_bytes"]), int(committed_bytes)))
+            conn.execute(
+                "UPDATE storage_reservation SET committed_bytes=?, state='ADJUSTED', updated_at=? WHERE reservation_id=?",
+                (new_committed, _utc_now(), reservation_id),
+            )
+            return dict(conn.execute("SELECT * FROM storage_reservation WHERE reservation_id=?", (reservation_id,)).fetchone())
+
+    def release_reservation(self, reservation_id: str, *, require_terminal_if_tracked: bool = True) -> dict:
+        with self.broker._tx() as conn:
+            jualm_discovery.ensure_v2_schema(conn)
+            cur = conn.execute("SELECT * FROM storage_reservation WHERE reservation_id=?", (reservation_id,)).fetchone()
+            if cur is None:
+                raise jualm.JualmError("unknown_reservation", reservation_id)
+            if require_terminal_if_tracked:
+                tl = conn.execute("SELECT terminal_state FROM task_lifecycle WHERE task_id=?", (cur["task_id"],)).fetchone()
+                if tl is not None and tl["terminal_state"] not in ("COMPLETED", "ABANDONED_AUTHORIZED", "FAILED_TERMINAL"):
+                    raise jualm.JualmError("cannot_release_non_terminal_task_reservation", tl["terminal_state"])
+            conn.execute(
+                "UPDATE storage_reservation SET state='RELEASED', updated_at=? WHERE reservation_id=?",
+                (_utc_now(), reservation_id),
+            )
+            return dict(conn.execute("SELECT * FROM storage_reservation WHERE reservation_id=?", (reservation_id,)).fetchone())
+
+    def get_reservation_summary(self, volume_uuid: str | None = None) -> dict:
+        with self.broker._tx() as conn:
+            jualm_discovery.ensure_v2_schema(conn)
+            if volume_uuid:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM storage_reservation WHERE volume_uuid=? AND state IN ('RESERVED','ADJUSTED')", (volume_uuid,)).fetchall()]
+            else:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM storage_reservation WHERE state IN ('RESERVED','ADJUSTED')").fetchall()]
+        unconsumed = sum(max(0, int(r["requested_bytes"]) + int(r["margin_bytes"]) - int(r["committed_bytes"])) for r in rows)
+        return {
+            "active_count": len(rows),
+            "requested_bytes": sum(int(r["requested_bytes"]) for r in rows),
+            "margin_bytes": sum(int(r["margin_bytes"]) for r in rows),
+            "committed_bytes": sum(int(r["committed_bytes"]) for r in rows),
+            "unconsumed_reserved_bytes": unconsumed,
+            "reservations": rows,
+        }
+
+    def record_pressure_sample(
+        self,
+        *,
+        volume_path: str,
+        volume_key: str = "internal",
+        available_bytes: int | None = None,
+        total_bytes: int | None = None,
+        attributed_growth: int = 0,
+        ts: float | None = None,
+        quality: str = "measured",
+    ) -> dict:
+        vol_uuid = jualm_discovery.get_volume_uuid(volume_path)
+        if available_bytes is None or total_bytes is None:
+            cap = _measure_volume_capacity(volume_path)
+            if cap is None:
+                raise jualm.JualmError("volume_capacity_unavailable", volume_path)
+            available_bytes = int(cap["available_bytes"]) if available_bytes is None else int(available_bytes)
+            total_bytes = int(cap["total_bytes"]) if total_bytes is None else int(total_bytes)
+        sample_ts = time.time() if ts is None else float(ts)
+        sid = "smp_" + uuid.uuid4().hex[:16]
+        with self.broker._tx() as conn:
+            jualm_discovery.ensure_v2_schema(conn)
+            uncons = conn.execute(
+                "SELECT COALESCE(SUM(MAX(0, (requested_bytes + margin_bytes) - committed_bytes)), 0) AS rem "
+                "FROM storage_reservation WHERE volume_uuid=? AND state IN ('RESERVED','ADJUSTED')",
+                (vol_uuid,),
+            ).fetchone()["rem"]
+            conn.execute(
+                "INSERT INTO pressure_sample VALUES(?,?,?,?,?,?,?,?,?)",
+                (sid, vol_uuid, volume_key, sample_ts, int(available_bytes), int(total_bytes), int(attributed_growth), int(uncons or 0), quality),
+            )
+            # Keep last 720 samples per volume
+            cnt = conn.execute("SELECT COUNT(*) AS c FROM pressure_sample WHERE volume_uuid=?", (vol_uuid,)).fetchone()["c"]
+            if cnt > 720:
+                conn.execute(
+                    "DELETE FROM pressure_sample WHERE sample_id IN (SELECT sample_id FROM pressure_sample WHERE volume_uuid=? ORDER BY ts ASC LIMIT ?)",
+                    (vol_uuid, cnt - 720),
+                )
+        return {"sample_id": sid, "volume_uuid": vol_uuid, "ts": sample_ts, "available_bytes": int(available_bytes), "reserved_future_bytes": int(uncons or 0)}
+
+    def forecast_pressure(
+        self,
+        *,
+        volume_path: str,
+        volume_key: str = "internal",
+        now: float | None = None,
+        horizon_seconds: int = 1800,
+    ) -> dict:
+        """Predict storage headroom using robust multi-window burn rate minus unconsumed reservations."""
+        import statistics as _stats
+        cur_ts = time.time() if now is None else float(now)
+        vol_uuid = jualm_discovery.get_volume_uuid(volume_path)
+        with self.broker._tx() as conn:
+            jualm_discovery.ensure_v2_schema(conn)
+            samples = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM pressure_sample WHERE volume_uuid=? AND ts >= ? ORDER BY ts ASC",
+                    (vol_uuid, cur_ts - 7200.0),
+                ).fetchall()
+            ]
+            t_row = conn.execute("SELECT * FROM volume_targets WHERE volume_key=?", (volume_key,)).fetchone()
+            uncons = conn.execute(
+                "SELECT COALESCE(SUM(MAX(0, (requested_bytes + margin_bytes) - committed_bytes)), 0) AS rem "
+                "FROM storage_reservation WHERE volume_uuid=? AND state IN ('RESERVED','ADJUSTED')",
+                (vol_uuid,),
+            ).fetchone()["rem"]
+        cap = _measure_volume_capacity(volume_path)
+        latest_avail = int(samples[-1]["available_bytes"]) if samples else (int(cap["available_bytes"]) if cap else 0)
+        latest_total = int(samples[-1]["total_bytes"]) if samples else (int(cap["total_bytes"]) if cap else 0)
+        target_bytes = DEFAULT_INTERNAL_TARGET_BYTES
+        hyst_bytes = DEFAULT_HYSTERESIS_BYTES
+        if t_row is not None:
+            if t_row["target_free_bytes"] is not None:
+                target_bytes = int(t_row["target_free_bytes"])
+            elif t_row["target_free_percent"] is not None and latest_total > 0:
+                target_bytes = int(latest_total * (float(t_row["target_free_percent"]) / 100.0))
+            hyst_bytes = int(t_row["hysteresis_bytes"])
+
+        res_future = int(uncons or 0)
+        unit_summary = {
+            "available_bytes": latest_avail,
+            "available_gb_decimal": round(latest_avail / 1_000_000_000.0, 3),
+            "available_gib": round(latest_avail / (1024.0 ** 3), 3),
+            "target_bytes": target_bytes,
+            "target_gb_decimal": round(target_bytes / 1_000_000_000.0, 3),
+            "target_gib": round(target_bytes / (1024.0 ** 3), 3),
+            "hysteresis_bytes": hyst_bytes,
+        }
+
+        if len(samples) < 3 or (samples[-1]["ts"] - samples[0]["ts"]) < 60.0:
+            return {
+                "schema": "jualm.pressure-forecast.v1",
+                "status": "UNKNOWN",
+                "reason": "insufficient_samples",
+                "volume_uuid": vol_uuid,
+                "volume_key": volume_key,
+                "samples_count": len(samples),
+                "unconsumed_reservations_bytes": res_future,
+                "projected_growth_bytes": None,
+                "projected_available_bytes": None,
+                "estimated_seconds_to_breach": None,
+                "preemptive_trigger": False,
+                "units": unit_summary,
+            }
+
+        window_rates: dict[str, float | None] = {}
+        for wlabel, wsec in (("5m", 300.0), ("30m", 1800.0), ("120m", 7200.0)):
+            w_pts = [s for s in samples if s["ts"] >= samples[-1]["ts"] - wsec]
+            if len(w_pts) < 2:
+                window_rates[wlabel] = None
+                continue
+            slopes = []
+            for a, b in zip(w_pts, w_pts[1:]):
+                dt = float(b["ts"]) - float(a["ts"])
+                if dt <= 0:
+                    continue
+                consumption = float(a["available_bytes"]) - float(b["available_bytes"])
+                slopes.append(consumption / dt)
+            if not slopes:
+                window_rates[wlabel] = None
+                continue
+            med = _stats.median(slopes)
+            # Outlier clamp: reject wild single spikes (>4x positive median magnitude)
+            filtered = [s for s in slopes if abs(s) <= max(abs(med) * 4.0, 1024.0)] or slopes
+            mean_rate = sum(filtered) / len(filtered)
+            window_rates[wlabel] = max(0.0, mean_rate)
+
+        # Noisy check: if non-zero slopes have huge dispersion without consistent consumption, return UNKNOWN
+        valid_rates = [r for r in window_rates.values() if r is not None]
+        all_step_slopes = [
+            (float(a["available_bytes"]) - float(b["available_bytes"])) / max(1.0, float(b["ts"]) - float(a["ts"]))
+            for a, b in zip(samples, samples[1:])
+        ]
+        if len(all_step_slopes) >= 3:
+            med_step = _stats.median(all_step_slopes)
+            mad = _stats.median([abs(x - med_step) for x in all_step_slopes])
+            if abs(med_step) > 0 and mad > abs(med_step) * 5.0 and len(samples) < 6:
+                return {
+                    "schema": "jualm.pressure-forecast.v1",
+                    "status": "UNKNOWN",
+                    "reason": "noisy_erratic_samples",
+                    "volume_uuid": vol_uuid,
+                    "volume_key": volume_key,
+                    "samples_count": len(samples),
+                    "unconsumed_reservations_bytes": res_future,
+                    "projected_growth_bytes": None,
+                    "projected_available_bytes": None,
+                    "estimated_seconds_to_breach": None,
+                    "preemptive_trigger": False,
+                    "units": unit_summary,
+                }
+
+        burn_bps = max(valid_rates) if valid_rates else 0.0
+        projected_growth = int(burn_bps * max(60, int(horizon_seconds)))
+        projected_avail = max(0, latest_avail - res_future - projected_growth)
+        preemptive = projected_avail < target_bytes or (latest_avail - res_future) < (target_bytes + hyst_bytes)
+        est_breach = None
+        if burn_bps > 1.0 and (latest_avail - res_future) > target_bytes:
+            est_breach = int((latest_avail - res_future - target_bytes) / burn_bps)
+        elif (latest_avail - res_future) <= target_bytes:
+            est_breach = 0
+        return {
+            "schema": "jualm.pressure-forecast.v1",
+            "status": "PREEMPTIVE_PRESSURE" if preemptive else "HEALTHY",
+            "volume_uuid": vol_uuid,
+            "volume_key": volume_key,
+            "samples_count": len(samples),
+            "window_burn_rates_bps": window_rates,
+            "robust_burn_rate_bps": round(burn_bps, 2),
+            "unconsumed_reservations_bytes": res_future,
+            "projected_growth_bytes": projected_growth,
+            "projected_available_bytes": projected_avail,
+            "estimated_seconds_to_breach": est_breach,
+            "preemptive_trigger": preemptive,
+            "units": unit_summary,
+        }
+
+    def optimize_media_evidence(
+        self,
+        media_path: str,
+        *,
+        manifest_path: str,
+        coverage_map: dict,
+        output_dir: str,
+        min_headroom_bytes: int = 16 * 1024 * 1024,
+        dry_run: bool = False,
+    ) -> dict:
+        """Compress disposable UI/test media strictly with verified manifest, coverage, lossless roundtrip SHA-256."""
+        import gzip as _gzip
+        import hashlib as _hashlib
+        import stat as _stat
+        norm = os.path.normpath(os.path.abspath(media_path))
+        denied, deny_reason = jualm_intelligence.hard_deny_check(norm)
+        if denied:
+            return {"path": norm, "status": "KEEP_HARD_DENY", "reason": deny_reason, "action_mode": "NONE", "actual_outcome": "RETAINED"}
+        if not manifest_path or not os.path.isfile(manifest_path):
+            return {"path": norm, "status": "KEEP_MISSING_MANIFEST", "action_mode": "NONE", "actual_outcome": "RETAINED"}
+        if not isinstance(coverage_map, dict) or not coverage_map:
+            return {"path": norm, "status": "KEEP_MISSING_COVERAGE_MAP", "action_mode": "NONE", "actual_outcome": "RETAINED"}
+        if dry_run:
+            return {"path": norm, "status": "DRY_RUN_ELIGIBLE", "action_mode": "NONE", "actual_outcome": "CANDIDATE_ONLY"}
+
+        pfd, leaf = disk._open_parent(norm)
+        try:
+            st = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
+            if not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
+                return {"path": norm, "status": "KEEP_INVALID_SOURCE", "action_mode": "NONE", "actual_outcome": "RETAINED"}
+            src_sha, _ = jualm_intelligence.compute_full_sha256(norm)
+            out_dir_norm = os.path.normpath(os.path.abspath(output_dir))
+            os.makedirs(out_dir_norm, mode=0o700, exist_ok=True)
+            vfs = os.statvfs(out_dir_norm)
+            if int(vfs.f_bavail * vfs.f_frsize) < int(st.st_size) + max(0, int(min_headroom_bytes)):
+                return {"path": norm, "status": "KEEP_INSUFFICIENT_SPACE", "action_mode": "NONE", "actual_outcome": "RETAINED"}
+            raw_bytes = Path(norm).read_bytes()
+            out_path = os.path.join(out_dir_norm, os.path.basename(norm) + ".gz")
+            with _gzip.open(out_path, "wb", compresslevel=6) as gz:
+                gz.write(raw_bytes)
+            with _gzip.open(out_path, "rb") as gz:
+                roundtrip = gz.read()
+            rt_sha = _hashlib.sha256(roundtrip).hexdigest()
+            if rt_sha != src_sha or len(roundtrip) != len(raw_bytes):
+                try:
+                    os.unlink(out_path)
+                except OSError:
+                    pass
+                return {"path": norm, "status": "KEEP_LOSSLESS_ROUNDTRIP_MISMATCH", "action_mode": "NONE", "actual_outcome": "RETAINED"}
+            os.unlink(leaf, dir_fd=pfd)
+            comp_bytes = int(os.lstat(out_path).st_size)
+            return {
+                "path": norm,
+                "compressed_path": out_path,
+                "manifest_path": manifest_path,
+                "status": "COLLECTED_MEDIA_LOSSLESS",
+                "action_mode": "PERMANENT_DELETE",
+                "actual_outcome": "PERMANENTLY_DELETED",
+                "roundtrip_sha256": rt_sha,
+                "logical_bytes_removed": int(st.st_size),
+                "compressed_bytes": comp_bytes,
+                "net_bytes_saved": int(st.st_size) - comp_bytes,
+            }
+        finally:
+            os.close(pfd)
 
     # ------------------------------------------------------------------
     # Volume Evaluation & Priority Ranking (Section 7, AT26)
@@ -647,32 +1077,69 @@ class StorageTargetController:
             cat = opp["category"]
             path = opp["path"]
             is_docker = opp["adapter"] == "docker_build_cache"
-            if not _is_cat_allowed(cat, "" if is_docker else path):
+            # PSI-12/13: Live recheck global_pause & per-volume pause immediately before mutation!
+            live_paused = False
+            with self.broker._tx() as conn:
+                if bool(self.broker._get_policy(conn, "global_pause").get("paused", False)):
+                    live_paused = True
+                elif not is_docker and path and os.path.lexists(path):
+                    try:
+                        pdev = int(os.lstat(path).st_dev)
+                        prow = conn.execute(
+                            "SELECT paused FROM volume_targets WHERE volume_key=? OR mount_path=?",
+                            ("internal" if not path.startswith("/Volumes/") else "", path),
+                        ).fetchall()
+                        if pdev in paused_vol_devs or any(bool(r["paused"]) for r in prow):
+                            live_paused = True
+                        elif not is_docker:
+                            for vr in conn.execute("SELECT mount_path, paused FROM volume_targets WHERE paused=1").fetchall():
+                                mp = os.path.normpath(vr["mount_path"])
+                                if path == mp or path.startswith(mp + "/") or (mp == "/" and not path.startswith("/Volumes/")):
+                                    live_paused = True
+                                    break
+                    except OSError:
+                        pass
+            if live_paused or not _is_cat_allowed(cat, "" if is_docker else path):
                 actions.append(
                     {
                         "adapter": opp["adapter"],
                         "category": cat,
                         "path": path,
                         "priority_score": opp["priority_score"],
-                        "status": "SKIPPED_POLICY_NOT_AUTO_OR_PAUSED",
+                        "status": "SKIPPED_PAUSED_PRE_UNLINK" if live_paused else "SKIPPED_POLICY_NOT_AUTO_OR_PAUSED",
+                        "action_mode": "NONE",
+                        "actual_outcome": "RETAINED",
+                        "trash_moved": False,
                         "allocated_bytes_removed": 0,
                     }
                 )
                 continue
 
             if opp["adapter"] == "git_worktree":
-                res = jualm_adapters.GitWorktreeAdapter.collect_worktree(
-                    path,
-                    stale_hours=float(cat_map[cat]["min_stale_hours"]),
-                    protected_exclusions=exclusions,
-                    dry_run=not execute,
-                )
+                if execute:
+                    res = {
+                        "status": "KEEP_COOPERATIVE_RETIREMENT_REQUIRED",
+                        "action_mode": "NONE",
+                        "actual_outcome": "RETAINED",
+                    }
+                else:
+                    res = jualm_adapters.GitWorktreeAdapter.collect_worktree(
+                        path,
+                        stale_hours=float(cat_map[cat]["min_stale_hours"]),
+                        protected_exclusions=exclusions,
+                        dry_run=True,
+                        policy_rev=int(cat_map[cat].get("policy_rev") or 1),
+                    )
             elif opp["adapter"] == "build_cache":
                 res = jualm_adapters.BuildCacheAdapter.collect_cache(
                     path,
                     stale_hours=float(cat_map[cat]["min_stale_hours"]),
                     protected_exclusions=exclusions,
                     dry_run=not execute,
+                    broker=self.broker,
+                    expected_policy_rev=int(cat_map[cat]["policy_rev"]),
+                    expected_identity=(opp["detail"]["device"], opp["detail"]["inode"]),
+                    keep_warm_floor_bytes=opp["detail"].get("min_warm_floor_bytes", 0),
                 )
                 if res.get("status") == "COLLECTED_BUILD_CACHE":
                     regen_est += int(opp["allocated_bytes"] * float(opp["regen_cost_score"]) * 0.25)
@@ -691,16 +1158,29 @@ class StorageTargetController:
             elif opp["adapter"] == "legacy_enrolled":
                 res = self.enrollment.collect_enrolled_file(opp["enrollment_id"], recovery_dir=recovery_dir, dry_run=not execute)
             elif opp["adapter"] == "docker_build_cache":
-                res = jualm_adapters.ColimaDockerAdapter.reclaim_docker_build_cache(
-                    opp["profile"],
-                    until_hours=int(max(1, cat_map[cat]["min_stale_hours"])),
-                    dry_run=not execute,
-                )
-                res["allocated_bytes_removed"] = res.get("reclaimed_bytes", 0)
-                res["logical_bytes_removed"] = res.get("reclaimed_bytes", 0)
+                res = {
+                    "status": "KEEP_DOCKER_BUILDER_AUTHORITY_UNVERIFIED" if execute else "CANDIDATE_DOCKER_BUILD_CACHE",
+                    "action_mode": "NONE",
+                    "actual_outcome": "RETAINED" if execute else "CANDIDATE_ONLY",
+                    "allocated_bytes_removed": 0,
+                    "logical_bytes_removed": 0,
+                    "guest_reclaimable_bytes": opp["detail"].get("docker", {}).get("build_cache_reclaimable_bytes", 0),
+                }
             else:
                 continue
 
+            st_str = str(res.get("status", ""))
+            if "actual_outcome" not in res:
+                if not execute or st_str.startswith("DRY_RUN"):
+                    res["action_mode"] = "NONE"
+                    res["actual_outcome"] = "CANDIDATE_ONLY"
+                elif st_str in ("COLLECTED", "COLLECTED_WORKTREE", "COLLECTED_BUILD_CACHE", "COLLECTED_DOCKER_BUILD_CACHE", "COLLECTED_MEDIA_LOSSLESS"):
+                    res["action_mode"] = "RECOVERY_COPY_THEN_DELETE" if res.get("recovery_id") else "PERMANENT_DELETE"
+                    res["actual_outcome"] = "RECOVERY_COPY_THEN_DELETED" if res.get("recovery_id") else "PERMANENTLY_DELETED"
+                else:
+                    res["action_mode"] = "NONE"
+                    res["actual_outcome"] = "RETAINED"
+            res.setdefault("trash_moved", False)
             ver_alloc += int(res.get("allocated_bytes_removed", 0))
             ver_logical += int(res.get("logical_bytes_removed", 0))
             actions.append(
@@ -719,6 +1199,18 @@ class StorageTargetController:
         volumes_after = self.evaluate_volumes()
         internal_after = next((v for v in volumes_after if v.get("is_internal") and v.get("mounted")), None)
         free_after = internal_after["available_bytes"] if internal_after else None
+
+        if execute and internal_after and internal_after.get("available_bytes") is not None:
+            try:
+                self.record_pressure_sample(
+                    volume_path=internal_after["mount_path"],
+                    volume_key=internal_after["volume_key"],
+                    available_bytes=int(internal_after["available_bytes"]),
+                    total_bytes=int(internal_after["total_bytes"] or 0),
+                    quality="measured",
+                )
+            except (jualm.JualmError, sqlite3.Error, OSError):
+                pass
 
         accounting = self.compute_accounting(
             free_before_bytes=free_before,
@@ -755,10 +1247,22 @@ class StorageTargetController:
                 ),
             )
 
+        deleted_any = any(a.get("actual_outcome") in ("PERMANENTLY_DELETED", "RECOVERY_COPY_THEN_DELETED") for a in actions) or int(l1_res.get("removed_count", 0)) > 0
+        run_actual_outcome = "CANDIDATE_ONLY"
+        if execute:
+            if any(action.get("actual_outcome") == "UNKNOWN_EFFECT" for action in actions):
+                run_actual_outcome = "UNKNOWN_EFFECT"
+            else:
+                run_actual_outcome = "PERMANENTLY_DELETED" if deleted_any else "RETAINED"
+
         return {
             "schema": "jualm.controller-run.v2",
             "run_id": run_id,
             "mode": "execute" if execute else "dry_run",
+            "action_mode": "PERMANENT_DELETE" if execute else "NONE",
+            "actual_outcome": run_actual_outcome,
+            "trash_moved": False,
+            "causal_reclaim_bytes": None,
             "trigger": trigger,
             "started_at": started_iso,
             "finished_at": finished_iso,
@@ -834,15 +1338,29 @@ class StorageTargetController:
         }
 
     # ------------------------------------------------------------------
-    # Unified File Room Storage Guardian Bridge Export (POD B, AT30)
+    # Unified File Room Storage Guardian Bridge Export (POD B, AT30, PSI-12)
     # ------------------------------------------------------------------
     def export_fileroom_bridge(self, *, redact_paths: bool = False) -> dict:
-        """Export unified JUALM 2.0 snapshot for File Room Storage Guardian UI."""
+        """Export unified JUALM 2.0/2.1 snapshot for File Room Storage Guardian UI."""
         volumes = self.evaluate_volumes()
         policies = self.list_policies()
         coverage = self.discovery.coverage_summary()
         accounting = self.compute_accounting()
         status = self.broker.status()
+        reservations = self.get_reservation_summary()
+
+        forecasts = []
+        for vol in volumes:
+            if vol.get("mounted"):
+                try:
+                    forecasts.append(
+                        self.forecast_pressure(
+                            volume_path=vol["mount_path"],
+                            volume_key=vol["volume_key"],
+                        )
+                    )
+                except (jualm.JualmError, OSError):
+                    continue
 
         with self.broker._tx() as conn:
             jualm_discovery.ensure_v2_schema(conn)
@@ -869,6 +1387,51 @@ class StorageTargetController:
                 dict(r)
                 for r in conn.execute("SELECT * FROM recovery_records ORDER BY created_at DESC LIMIT 50").fetchall()
             ]
+            wt_bindings = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT worktree_id, repo_id, volume_uuid, root_relpath, worktree_path, head_sha, branch, "
+                    "task_id, generation, state, reason, manifest_path, policy_rev, updated_at "
+                    "FROM worktree_binding ORDER BY updated_at DESC LIMIT 100"
+                ).fetchall()
+            ]
+            cache_leases = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT lease_id, cache_key, cache_path, volume_uuid, task_id, generation, state, expires_at, updated_at "
+                    "FROM cache_lease ORDER BY updated_at DESC LIMIT 100"
+                ).fetchall()
+            ]
+            task_lifecycles = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT task_id, provider, generation, terminal_state, last_event_seq, heartbeat_at, policy_rev, updated_at "
+                    "FROM task_lifecycle ORDER BY updated_at DESC LIMIT 100"
+                ).fetchall()
+            ]
+            rcpt_rows = conn.execute(
+                "SELECT body_json FROM receipts ORDER BY created_at DESC LIMIT 200"
+            ).fetchall()
+
+        outcome_counts: dict[str, int] = {
+            "PERMANENTLY_DELETED": 0,
+            "RECOVERY_COPY_THEN_DELETED": 0,
+            "RETAINED": 0,
+            "QUARANTINED": 0,
+            "UNKNOWN_EFFECT": 0,
+            "CANDIDATE_ONLY": 0,
+        }
+        trash_moved_count = 0
+        for rr in rcpt_rows:
+            try:
+                body = json.loads(rr["body_json"])
+            except ValueError:
+                continue
+            ao = body.get("actual_outcome")
+            if ao in outcome_counts:
+                outcome_counts[ao] += 1
+            if body.get("trash_moved"):
+                trash_moved_count += 1
 
         def _scrub(p: str) -> str:
             if not redact_paths or not p:
@@ -887,10 +1450,19 @@ class StorageTargetController:
                 rt["path"] = _scrub(rt["path"])
             for cl in coverage["small_file_clusters"]:
                 cl["dir_path"] = _scrub(cl["dir_path"])
+            for wb in wt_bindings:
+                wb["worktree_path"] = _scrub(wb.get("worktree_path", ""))
+                wb["manifest_path"] = _scrub(wb.get("manifest_path", ""))
+                wb["root_relpath"] = _scrub(wb.get("root_relpath", ""))
+            for cl_row in cache_leases:
+                cl_row["cache_path"] = _scrub(cl_row.get("cache_path", ""))
+            for rsv in reservations["reservations"]:
+                rsv["mount_path"] = _scrub(rsv.get("mount_path", ""))
 
         return {
             "schema": "jualm.fileroom-bridge.v2",
             "schema_version": 2,
+            "bridge_revision": "2.1",
             "generated_at": _utc_now(),
             "redacted": redact_paths,
             "l1_status": status,
@@ -900,6 +1472,16 @@ class StorageTargetController:
             "accounting": accounting,
             "enrollments": enrollments,
             "recoveries": recoveries,
+            "reservations": reservations,
+            "forecasts": forecasts,
+            "worktree_bindings": wt_bindings,
+            "cache_leases": cache_leases,
+            "task_lifecycles": task_lifecycles,
+            "permanent_deletion_summary": {
+                "outcome_counts": outcome_counts,
+                "trash_moved_count": trash_moved_count,
+                "collection_modes": {c["category"]: c.get("collection_mode", "review_only") for c in policies["category_policies"]},
+            },
             "trends": [
                 {
                     "at": r["finished_at"],

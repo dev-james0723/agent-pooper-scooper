@@ -1,23 +1,37 @@
-# JUALM 2.0 Product Requirements Document (PRD)
+# JUALM 2.0 Product Requirements Document (PRD) — Revision 1.1
+
+**Release:** `0.4.0` (Proactive Storage Intelligence)
+**Spec Revision:** 1.1 (incorporating `PSI-01`–`PSI-13`, with `PSI-13` Permanent Delete First as mandatory P0)
 
 ## 1. Objective
 
-Transform JUALM from a managed-scratch in-flight collector into a whole-machine autonomous storage intelligence engine that maximizes safely recoverable physical storage, prevents future waste at its source, and maintains configurable per-volume free-space targets (default 500 GiB on internal SSD) without manual file-by-file intervention.
+Transform JUALM from a managed-scratch in-flight collector into a whole-machine autonomous storage intelligence engine that maintains healthy internal SSD capacity across concurrent agents, prevents waste at the source via external-first routing and atomic reservations, retires completed reconstructible worktrees promptly, and reclaims historical waste through autonomous permanent deletion of verified eligible artifacts with durable evidence.
 
-## 2. Core User Outcomes
+## 2. Core User Outcomes & Requirements (`PSI-01`–`PSI-13`)
 
-1. **Zero Blind Spots**: Discover historical files at arbitrary depth and any individual file size (including small-file clusters) via incremental resumable cursors that survive interruptions without hanging.
-2. **Evidence-Based Redundancy Resolution**: Resolve historical unknowns safely by proving exact duplication, verified archive extraction, genuine document supersession, or clean merged Git ancestry — never by age, extension, or AI confidence alone.
-3. **Native Subsystem Safety**: Use dedicated native adapters for Git worktrees, duplicate repositories, Colima/Docker, build/dependency caches, archives/installers, and historical agent artifacts.
-4. **Closed-Loop Storage Target Enforcement**: Measure physical free space, rank highest net-benefit internal SSD opportunities first, execute authorized batches, verify physical delta, and report exact remaining deficits and protected blockers if the target cannot safely be reached.
-5. **Truthful Physical Accounting**: Separate logical bytes, allocated bytes, APFS clone/sparse/snapshot uncertainty, same-volume quarantine (0 B reclaimed), regeneration cost, JUALM self-overhead, and measured free-space delta.
-6. **Unified Ecosystem (POD A + POD B)**:
-   - **POD A**: Universal agent hooks (`claude`, `codex`, `gemini`, `antigravity`, `ac`, `kynlo`) with real-time `🧹 GC Receipt` delivery and root-cause elimination of `unobserved_unregistered` backlog.
-   - **POD B**: Portable public-ready File Room Storage Guardian integration reusing Mac Brain indexing and exposing progressive-disclosure storage controls, worktree/Colima/cache/duplicate views, trends, receipts, and collision-safe restore.
+| ID | Priority | Outcome |
+| --- | --- | --- |
+| `PSI-01` | P0 | Event-driven cooperative retirement of finished reconstructible Git worktrees (`<= 60s` target), preserving branches, tags, commits, and open PRs. |
+| `PSI-02` | P0 | Resumable whole-machine historical inventory across all approved roots, arbitrary depth, small-file clusters, inode deduplication, and `SF_DATALESS` cloud protection. |
+| `PSI-03` | P1 | Same-volume native `pnpm` / `uv` store metadata detection and safe reuse without forced package-manager migration. |
+| `PSI-04` | P1 | Exact SHA-256 duplicate and Merkle directory deduplication with canonical preservation; semantic resemblance remains strictly review-only. |
+| `PSI-05` | P1 | Context-aware Colima/Docker build-cache reclamation guarding persistent volumes, stopped VMs, and active `buildx`/`buildkit` builders, with 4 separate metrics. |
+| `PSI-06` | P1 | Lease-aware build cache lifecycle respecting warm floors, offline risk, regeneration cost, and concurrent task cache leases. |
+| `PSI-07` | P0 | External-first routing with verified volume UUID, non-bare-mount check, read-only check, and physical headroom; zero silent spill to internal SSD. |
+| `PSI-08` | P0 | Statistical storage pressure forecasting (`UNKNOWN` on sparse/noisy samples), preserving target + hysteresis in explicit GB and GiB units. |
+| `PSI-09` | P0 | Per-agent atomic storage reservations across concurrent tasks with checkpoint adjustment and terminal-state release. |
+| `PSI-10` | P1 | Evidence-aware lossless media optimization with independent decoded verification, headroom gates, and original preservation on ambiguity. |
+| `PSI-11` | P0 | Durable task lifecycle tracking distinguishing paused, quota-blocked, crashed, and resumable tasks from explicitly abandoned/completed work. |
+| `PSI-12` | P0 | Single authoritative Storage Guardian controller, SQLite WAL DB, File Room v2.1 bridge, receipts, and immediate kill switches/volume pauses. |
+| `PSI-13` | **P0** | **Autonomous Permanent Delete First**: cleanup executes permanent deletion via guarded `O_NOFOLLOW` `dir_fd` unlink or native non-force removal — never macOS Trash relocation, manual Trash emptying, or dry-run substitution. |
 
-## 3. Non-Negotiable Safety Invariants
+## 3. Non-Negotiable Safety & Policy Invariants
 
-- Never execute LLM-generated shell deletes, blanket `rm -rf`, unrestricted `git clean`, `git worktree remove --force`, or indiscriminate `docker volume prune`.
-- Never weaken safety gates under critical disk pressure.
-- Never delete credentials, keychains, protected memory/conversation databases, active worktrees, unpushed commits, dirty files, unique documents, or cloud-synced/dataless files.
-- Keep public product defaults fail-closed (automatic cleanup OFF until explicit opt-in) and strictly separate personal host policies from portable code.
+1. **Permanent Delete First (`PSI-13`)**:
+   - Approved disposable artifacts and authorized historical enrollments execute permanent deletion directly when policy, identity, generation, `policy_rev`, and safety gates pass, without per-file prompts.
+   - Ordinary reproducible disposable artifacts do not require Trash or recovery copies when `collection_mode = permanent_delete`. Where `collection_mode = recovery_copy_then_delete`, the verified SHA-256 recovery copy MUST be written and synced before unlinking the source, or else the source is retained.
+   - Same-volume quarantine is an exceptional non-reclaiming outcome (`0 B` physical reclaim) and is never reported as permanent deletion.
+   - Every receipt distinguishes `PERMANENTLY_DELETED`, `RECOVERY_COPY_THEN_DELETED`, `RETAINED`, `QUARANTINED`, `UNKNOWN_EFFECT`, and `CANDIDATE_ONLY`.
+2. **Never Weaken Safety Under Pressure**: Extreme disk deficits tighten budgets and defer optional allocations, never bypass hard-deny rules or delete protected/unpushed/dirty/active/unknown artifacts.
+3. **Fail-Closed Public Defaults**: Fresh public installs keep automatic cleanup **OFF** (`review_only`) until explicit owner opt-in, and private paths/secrets never enter the public repository (`tools/publication_gate.py`).
+4. **Zero Duplicate Daemons & Read-Only Classifier**: `cleanup_classifier.py` remains strictly read-only; one broker (`jualm.py`), one SQLite database (`jualm.sqlite3`), and one scheduler (`io.agent-pooper-scooper.autopilot`) govern all layers.

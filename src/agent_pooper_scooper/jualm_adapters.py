@@ -15,6 +15,8 @@ Dedicated, independently validated adapters for each storage subsystem:
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -69,6 +71,13 @@ def _utc_now() -> str:
 
 _SAFE_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 _TRUSTED_BIN_DIRS = ("/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin")
+
+
+def _local_docker_environment(socket_path: str) -> dict[str, str]:
+    env = dict(os.environ, DOCKER_HOST=f"unix://{socket_path}")
+    for variable in ("DOCKER_CONTEXT", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_API_VERSION"):
+        env.pop(variable, None)
+    return env
 
 
 def _resolve_trusted_bin(name: str) -> str:
@@ -134,26 +143,53 @@ def _run_git(repo_dir: str, git_args: list[str], *, timeout: float = 15.0) -> su
     return _run(safe_argv, env=safe_env, timeout=timeout)
 
 
-def _live_process_snapshot(*, include_lsof: bool = True) -> tuple[set[str], str]:
-    """Capture active process args and (best-effort bounded) process CWDs."""
+def _live_process_snapshot_with_status(*, include_lsof: bool = True) -> tuple[set[str], str, bool]:
+    """Capture active process args, CWDs, and whether lsof inspection completed cleanly."""
     live_args = ""
     cwds: set[str] = set()
+    lsof_complete = not include_lsof
     try:
         r = _run(["/bin/ps", "-axo", "args"], timeout=5.0)
         if r.returncode == 0:
             live_args = r.stdout
     except (OSError, subprocess.SubprocessError):
         pass
-    if include_lsof and shutil.which("lsof"):
-        try:
-            r = _run(["/usr/sbin/lsof", "-nP", "-d", "cwd", "-Fn"], timeout=8.0)
-            if r.returncode in (0, 1):
-                for line in r.stdout.splitlines():
-                    if line.startswith("n/"):
-                        cwds.add(os.path.normpath(line[1:]))
-        except (OSError, subprocess.SubprocessError):
-            pass
+    if include_lsof:
+        lsof_bin = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else "")
+        if lsof_bin:
+            try:
+                r = _run([lsof_bin, "-nP", "-d", "cwd", "-Fn"], timeout=8.0)
+                if r.returncode in (0, 1):
+                    lsof_complete = True
+                    for line in r.stdout.splitlines():
+                        if line.startswith("n/"):
+                            cwds.add(os.path.normpath(line[1:]))
+            except (OSError, subprocess.SubprocessError):
+                lsof_complete = False
+        else:
+            lsof_complete = False
+    return cwds, live_args, lsof_complete
+
+
+def _live_process_snapshot(*, include_lsof: bool = True) -> tuple[set[str], str]:
+    """Capture active process args and (best-effort bounded) process CWDs."""
+    cwds, live_args, _ok = _live_process_snapshot_with_status(include_lsof=include_lsof)
     return cwds, live_args
+
+
+def _cache_open_file_blocker(path: str) -> str | None:
+    lsof = shutil.which("lsof")
+    if lsof is None:
+        return "open_file_inspection_unavailable"
+    try:
+        files = _run([lsof, "-nP", "-Fp", "+D", path], timeout=8.0)
+    except (OSError, subprocess.SubprocessError):
+        return "open_file_inspection_unverified"
+    if files.returncode == 1 and not files.stdout.strip() and not files.stderr.strip():
+        return None
+    if any(line.startswith("p") for line in files.stdout.splitlines()):
+        return "cache_has_open_files"
+    return "open_file_inspection_unverified"
 
 
 def _is_path_active(path: str, active_cwds: set[str], live_ps: str) -> bool:
@@ -177,10 +213,39 @@ def _measure_tree(path: str, *, max_entries: int = 80_000, max_depth: int = 32) 
     }
 
 
+def _permanent_delete_policy_blocker(policy: dict, path: str, device: int) -> str | None:
+    if policy.get("mode") != "auto_eligible":
+        return f"category_policy_not_auto_eligible:{policy.get('mode')}"
+    if policy.get("collection_mode") != "permanent_delete" or policy.get("require_recovery_copy"):
+        return "permanent_delete_not_authorized"
+    try:
+        roots = json.loads(policy["allowed_roots_json"])
+    except (KeyError, TypeError, ValueError):
+        return "authorized_roots_unverifiable"
+    if not isinstance(roots, list):
+        return "authorized_roots_unverifiable"
+    path = os.path.realpath(path)
+    for root in roots:
+        if not isinstance(root, str) or not os.path.isabs(root):
+            continue
+        resolved = os.path.realpath(root)
+        try:
+            root_device = os.stat(resolved).st_dev
+        except (OSError, ValueError):
+            continue
+        if root_device == device and os.path.commonpath([path, resolved]) == resolved:
+            return None
+    return "outside_authorized_roots"
+
+
+class _DirectoryPreflightError(jualm.JualmError):
+    """A refusal before the collector has changed any entry."""
+
+
 def _safe_remove_directory_tree(
     path: str,
     *,
-    expected_dev: int | None = None,
+    expected_identity: tuple[int, int] | None = None,
     forbid_git: bool = False,
     protected_exclusions: list[str] | tuple[str, ...] = (),
 ) -> tuple[int, int]:
@@ -209,18 +274,30 @@ def _safe_remove_directory_tree(
     st = os.lstat(norm)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != my_uid:
         raise jualm.JualmError("not_owned_physical_directory", norm)
-    if expected_dev is not None and int(st.st_dev) != expected_dev:
-        raise jualm.JualmError("directory_device_mismatch", norm)
+    if expected_identity is not None and (st.st_dev, st.st_ino) != expected_identity:
+        raise _DirectoryPreflightError("directory_identity_changed", norm)
     root_dev = int(st.st_dev)
     root_ino = int(st.st_ino)
     files_removed = 0
     alloc_removed = 0
     seen_inodes: set[tuple[int, int]] = set()
+    verified_entries: dict[str, tuple[int, int, int, int]] = {}
 
-    def _walk_rm(cur_fd: int) -> None:
+    def _walk(cur_fd: int, directory: str, depth: int, *, remove: bool) -> None:
         nonlocal files_removed, alloc_removed
-        entries = list(os.scandir(cur_fd))
+        if depth > 32:
+            raise jualm.JualmError("directory_preflight_depth_limit")
+        with os.scandir(cur_fd) as scan:
+            entries = []
+            for ent in scan:
+                if len(entries) >= 50_000:
+                    raise jualm.JualmError("directory_preflight_entry_limit")
+                entries.append(ent)
         for ent in entries:
+            entry_path = os.path.join(directory, ent.name)
+            denied, reason = jualm_intelligence.hard_deny_check(entry_path, protected_exclusions=protected_exclusions)
+            if denied:
+                raise jualm.JualmError("protected_directory_entry", reason)
             if forbid_git and ent.name == ".git":
                 raise jualm.JualmError("nested_git_marker_refused")
             est = ent.stat(follow_symlinks=False)
@@ -230,13 +307,26 @@ def _safe_remove_directory_tree(
                 raise jualm.JualmError("unowned_entry_during_remove")
             if getattr(est, "st_flags", 0) & jualm_discovery.SF_DATALESS:
                 raise jualm.JualmError("cloud_dataless_entry_refused")
+            if not stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode) and (
+                not stat.S_ISREG(est.st_mode) or est.st_nlink != 1
+            ):
+                raise jualm.JualmError("directory_entry_not_disposable_regular_file")
+            identity = (est.st_dev, est.st_ino, est.st_mode, est.st_ctime_ns)
+            if remove:
+                if verified_entries.get(entry_path) != identity:
+                    raise jualm.JualmError("directory_entry_changed_since_preflight")
+            else:
+                if len(verified_entries) >= 50_000:
+                    raise jualm.JualmError("directory_preflight_entry_limit")
+                verified_entries[entry_path] = identity
             if stat.S_ISLNK(est.st_mode) or not stat.S_ISDIR(est.st_mode):
-                key = (int(est.st_dev), int(est.st_ino))
-                if key not in seen_inodes:
-                    seen_inodes.add(key)
-                    alloc_removed += int(getattr(est, "st_blocks", 0) * 512)
-                files_removed += 1
-                os.unlink(ent.name, dir_fd=cur_fd)
+                if remove:
+                    os.unlink(ent.name, dir_fd=cur_fd)
+                    key = (int(est.st_dev), int(est.st_ino))
+                    if key not in seen_inodes and est.st_nlink == 1:
+                        seen_inodes.add(key)
+                        alloc_removed += int(getattr(est, "st_blocks", 0) * 512)
+                    files_removed += 1
             else:
                 sub_fd = os.open(ent.name, disk._DIR_FLAGS, dir_fd=cur_fd)
                 try:
@@ -248,15 +338,16 @@ def _safe_remove_directory_tree(
                         or sst.st_uid != my_uid
                     ):
                         raise jualm.JualmError("subdir_toctou_or_mount_mismatch")
-                    if (stat.S_IMODE(sst.st_mode) & 0o700) != 0o700:
+                    if remove and (stat.S_IMODE(sst.st_mode) & 0o700) != 0o700:
                         try:
                             os.fchmod(sub_fd, stat.S_IMODE(sst.st_mode) | 0o700)
                         except OSError:
                             pass
-                    _walk_rm(sub_fd)
+                    _walk(sub_fd, entry_path, depth + 1, remove=remove)
                 finally:
                     os.close(sub_fd)
-                os.rmdir(ent.name, dir_fd=cur_fd)
+                if remove:
+                    os.rmdir(ent.name, dir_fd=cur_fd)
 
     parent_fd, leaf = disk._open_parent(norm)
     try:
@@ -270,7 +361,11 @@ def _safe_remove_directory_tree(
                 or dst.st_uid != my_uid
             ):
                 raise jualm.JualmError("root_directory_toctou_mismatch", norm)
-            _walk_rm(dfd)
+            try:
+                _walk(dfd, norm, 0, remove=False)
+            except (OSError, jualm.JualmError) as exc:
+                raise _DirectoryPreflightError("directory_preflight_refused", str(exc)) from exc
+            _walk(dfd, norm, 0, remove=True)
         finally:
             os.close(dfd)
         os.rmdir(leaf, dir_fd=parent_fd)
@@ -283,15 +378,44 @@ def _safe_remove_directory_tree(
 # L5-A: Git Worktree Intelligence (AT06, AT07, AT08, AT09)
 # ---------------------------------------------------------------------------
 class GitWorktreeAdapter:
-    """12-point verification & Git-native non-force collection for historical worktrees."""
+    """12-point verification, cooperative lifecycle retirement & non-force Git removal."""
 
     @staticmethod
     def _parse_worktree_list(main_repo: str) -> dict[str, dict]:
+        # Prefer NUL-separated porcelain format (-z) so paths with spaces/unusual bytes are parsed safely
+        rz = _run_git(main_repo, ["worktree", "list", "--porcelain", "-z"], timeout=10.0)
+        if rz.returncode == 0 and "\x00" in rz.stdout:
+            out: dict[str, dict] = {}
+            cur: dict = {}
+            for tok in rz.stdout.split("\x00"):
+                if tok == "":
+                    if cur.get("path"):
+                        out[os.path.realpath(cur["path"])] = cur
+                    cur = {}
+                    continue
+                if tok.startswith("worktree "):
+                    cur["path"] = os.path.normpath(tok[9:])
+                elif tok.startswith("HEAD "):
+                    cur["head"] = tok[5:].strip()
+                elif tok.startswith("branch "):
+                    cur["branch"] = tok[7:].strip()
+                elif tok == "detached":
+                    cur["detached"] = True
+                elif tok == "bare":
+                    cur["bare"] = True
+                elif tok.startswith("locked"):
+                    cur["locked"] = True
+                elif tok.startswith("prunable"):
+                    cur["prunable"] = True
+            if cur.get("path"):
+                out[os.path.realpath(cur["path"])] = cur
+            return out
+
         r = _run_git(main_repo, ["worktree", "list", "--porcelain"], timeout=10.0)
         if r.returncode != 0:
             return {}
-        out: dict[str, dict] = {}
-        cur: dict = {}
+        out = {}
+        cur = {}
         for line in r.stdout.splitlines():
             if not line.strip():
                 if cur.get("path"):
@@ -315,6 +439,44 @@ class GitWorktreeAdapter:
         if cur.get("path"):
             out[os.path.realpath(cur["path"])] = cur
         return out
+
+    @staticmethod
+    def _inspect_ignored_subtree(wt_norm: str, top_seg: str, *, max_entries: int = 2000) -> list[str]:
+        """Bounded O_NOFOLLOW walk inside an ignored build dir checking for nested secrets/DBs/evidence."""
+        target = os.path.join(wt_norm, top_seg)
+        findings: list[str] = []
+        if os.path.islink(target):
+            return [f"{top_seg}:symlink_dir"]
+        if not os.path.isdir(target):
+            return []
+        checked = 0
+        try:
+            for dp, dns, fns in os.walk(target, followlinks=False):
+                for dname in list(dns):
+                    if dname == ".git":
+                        findings.append(os.path.relpath(os.path.join(dp, dname), wt_norm))
+                    dlow = dname.lower()
+                    if dlow in ("rollback", "release-evidence", "cleanup-recovery", ".ssh", ".aws", ".gnupg"):
+                        findings.append(os.path.relpath(os.path.join(dp, dname), wt_norm))
+                for fn in fns:
+                    checked += 1
+                    if checked > max_entries:
+                        findings.append(f"{top_seg}:subtree_scan_truncated")
+                        return findings
+                    rel_f = os.path.relpath(os.path.join(dp, fn), wt_norm)
+                    base = fn.lower()
+                    ext = Path(base).suffix.lstrip(".")
+                    if (
+                        base.startswith(".env")
+                        or base in jualm_intelligence.SENSITIVE_EXACT_NAMES
+                        or base.endswith(("-wal", "-shm", "-journal"))
+                        or ext in (jualm_intelligence.SENSITIVE_EXTENSIONS | jualm_intelligence.PROTECTED_DB_AND_MODEL_EXTENSIONS)
+                        or any(pat.search(fn) for pat in jualm_intelligence.CANONICAL_SPEC_PATTERNS)
+                    ):
+                        findings.append(rel_f)
+        except OSError:
+            findings.append(f"{top_seg}:subtree_unreadable")
+        return findings
 
     @staticmethod
     def _resolve_main_repo(wt_path: str) -> tuple[str | None, str | None, str | None]:
@@ -376,13 +538,25 @@ class GitWorktreeAdapter:
         open_pr_branches: set[str] | None = None,
         protected_exclusions: list[str] | tuple[str, ...] = (),
         measure_size: bool = True,
+        require_known_pr_state: bool = False,
+        require_remote_ref: bool = False,
+        durable_archival_proof: str = "",
+        block_on_incomplete_lsof: bool = False,
     ) -> dict:
         norm = os.path.normpath(os.path.abspath(wt_path))
+        lsof_complete = True
         if active_cwds is None or live_ps is None:
-            active_cwds, live_ps = _live_process_snapshot()
+            cwds_snap, ps_snap, lsof_complete = _live_process_snapshot_with_status()
+            if active_cwds is None:
+                active_cwds = cwds_snap
+            if live_ps is None:
+                live_ps = ps_snap
 
         reasons: list[str] = []
-        checks: dict[str, object] = {}
+        checks: dict[str, object] = {"lsof_complete": lsof_complete}
+
+        if block_on_incomplete_lsof and not lsof_complete:
+            reasons.append("incomplete_process_or_fd_inspection")
 
         if not os.path.isdir(norm) or os.path.islink(norm):
             return cls._early_protected(norm, "not_physical_directory")
@@ -449,11 +623,13 @@ class GitWorktreeAdapter:
         checks["head"] = head_sha
         checks["branch"] = branch_name
 
-        # Rollback/release name guard & open PR guard
+        # Rollback/release name guard & open/unknown PR guard
         low_path = norm.lower()
         if any(tok in low_path for tok in ("rollback", "recovery-backup", "release-evidence")):
             reasons.append("rollback_or_recovery_path_protected")
-        if open_pr_branches and branch_name and branch_name in open_pr_branches:
+        if require_known_pr_state and open_pr_branches is None:
+            reasons.append("unknown_pr_state")
+        elif open_pr_branches and branch_name and branch_name in open_pr_branches:
             reasons.append("pending_open_pr")
 
         # Cleanliness check: staged, unstaged, AND untracked files (AT07)
@@ -467,12 +643,13 @@ class GitWorktreeAdapter:
         else:
             checks["dirty_count"] = 0
 
-        # Ignored non-build unique files check (--ignored=traditional catches files inside ignored dirs!)
+        # Ignored non-build unique files check PLUS bounded walk inside ignored build subdirs (PSI-T02)
         r_ign = _run_git(norm, ["status", "--porcelain=v1", "--ignored=traditional", "--untracked-files=all"], timeout=15.0)
         if r_ign.returncode != 0:
             reasons.append("git_ignored_status_failed")
         else:
-            unique_ignored = []
+            unique_ignored: list[str] = []
+            inspected_ignored_tops: set[str] = set()
             for ln in r_ign.stdout.splitlines():
                 if not ln.startswith("!! "):
                     continue
@@ -485,8 +662,13 @@ class GitWorktreeAdapter:
                     or base in jualm_intelligence.SENSITIVE_EXACT_NAMES
                     or base.endswith(("-wal", "-shm", "-journal"))
                     or ext in (jualm_intelligence.SENSITIVE_EXTENSIONS | jualm_intelligence.PROTECTED_DB_AND_MODEL_EXTENSIONS)
+                    or any(pat.search(os.path.basename(rel_p)) for pat in jualm_intelligence.CANONICAL_SPEC_PATTERNS)
                 )
                 if top_seg in SAFE_IGNORED_BUILD_DIRS and not is_sensitive_or_db:
+                    raw_top = rel_p.split("/", 1)[0]
+                    if raw_top not in inspected_ignored_tops:
+                        inspected_ignored_tops.add(raw_top)
+                        unique_ignored.extend(cls._inspect_ignored_subtree(norm, raw_top))
                     continue
                 unique_ignored.append(rel_p)
             if unique_ignored:
@@ -515,16 +697,18 @@ class GitWorktreeAdapter:
                     if r_lfs.returncode != 0 or r_lfs.stdout.strip():
                         reasons.append("git_lfs_unpushed_or_dirty")
 
-        # Merge ancestry check (AT06, AT08) — unmerged pushed branches stay CLASS_C, not auto CLASS_B!
+        # Merge ancestry check (AT06, AT08, PSI-01): tree equivalence alone without ancestry or archival proof is insufficient!
         preserved = False
         pushed_only = False
+        tree_only_unproven = False
         preservation_proof = ""
         if head_sha and main_repo and os.path.isdir(main_repo):
             r_cat = _run_git(main_repo, ["cat-file", "-e", f"{head_sha}^{{commit}}"], timeout=8.0)
             if r_cat.returncode != 0:
                 reasons.append("commit_absent_in_main_repo")
             else:
-                for ref in ("origin/main", "origin/master", "main", "master"):
+                refs_to_check = ("origin/main", "origin/master") if require_remote_ref else ("origin/main", "origin/master", "main", "master")
+                for ref in refs_to_check:
                     r_ref = _run_git(main_repo, ["rev-parse", "--verify", "--quiet", ref], timeout=5.0)
                     if r_ref.returncode != 0:
                         continue
@@ -536,20 +720,28 @@ class GitWorktreeAdapter:
                     if branch_name:
                         r_diff = _run_git(main_repo, ["diff", "--no-ext-diff", "--no-textconv", "--quiet", head_sha, ref], timeout=8.0)
                         if r_diff.returncode == 0:
-                            preserved = True
-                            preservation_proof = f"tree_identical_to:{ref}"
-                            break
+                            if durable_archival_proof:
+                                preserved = True
+                                preservation_proof = f"tree_identical_verified_archival_proof:{ref}"
+                                break
+                            tree_only_unproven = True
                 if not preserved:
-                    r_unpushed = _run_git(main_repo, ["rev-list", head_sha, "--not", "--remotes"], timeout=8.0)
-                    r_has_remotes = _run_git(main_repo, ["for-each-ref", "--count=1", "refs/remotes/"], timeout=5.0)
-                    if r_has_remotes.returncode == 0 and r_has_remotes.stdout.strip():
-                        if r_unpushed.returncode == 0 and not r_unpushed.stdout.strip():
-                            pushed_only = True
-                            preservation_proof = "pushed_unmerged_branch_review_only"
-                        else:
-                            reasons.append("unpushed_commits")
+                    if durable_archival_proof and not require_remote_ref:
+                        preserved = True
+                        preservation_proof = f"durable_archival_proof:{durable_archival_proof[:32]}"
+                    elif tree_only_unproven:
+                        reasons.append("tree_equivalent_without_ancestry_or_archival_proof")
                     else:
-                        reasons.append("unmerged_local_commits")
+                        r_unpushed = _run_git(main_repo, ["rev-list", head_sha, "--not", "--remotes"], timeout=8.0)
+                        r_has_remotes = _run_git(main_repo, ["for-each-ref", "--count=1", "refs/remotes/"], timeout=5.0)
+                        if r_has_remotes.returncode == 0 and r_has_remotes.stdout.strip():
+                            if r_unpushed.returncode == 0 and not r_unpushed.stdout.strip():
+                                pushed_only = True
+                                preservation_proof = "pushed_unmerged_branch_review_only"
+                            else:
+                                reasons.append("unpushed_commits")
+                        else:
+                            reasons.append("unmerged_local_commits")
         checks["preserved"] = preserved
         checks["preservation_proof"] = preservation_proof
 
@@ -611,7 +803,6 @@ class GitWorktreeAdapter:
             rnorm = os.path.normpath(os.path.abspath(root))
             if not os.path.isdir(rnorm) or os.path.islink(rnorm):
                 continue
-            # Check root itself and up to depth 3 for `.git` files (catches ~/Projects/*, **/.claude/worktrees/*, ~/.ao/data/worktrees/*/*)
             for dirpath, dirnames, filenames in os.walk(rnorm, followlinks=False):
                 depth = 0 if dirpath == rnorm else os.path.relpath(dirpath, rnorm).count(os.sep) + 1
                 if ".git" in filenames:
@@ -619,7 +810,6 @@ class GitWorktreeAdapter:
                     dirnames[:] = []
                     continue
                 if ".git" in dirnames:
-                    # Also check .claude/worktrees nested inside a main repo!
                     cw = os.path.join(dirpath, ".claude", "worktrees")
                     if os.path.isdir(cw) and not os.path.islink(cw):
                         try:
@@ -668,19 +858,55 @@ class GitWorktreeAdapter:
         open_pr_branches: set[str] | None = None,
         protected_exclusions: list[str] | tuple[str, ...] = (),
         dry_run: bool = False,
+        manifest_dir: str | None = None,
+        policy_rev: int = 1,
+        expected_identity: tuple[int, int] | None = None,
+        require_known_pr_state: bool = False,
+        require_remote_ref: bool = False,
+        durable_archival_proof: str = "",
+        block_on_incomplete_lsof: bool = False,
+        removal_guard: Callable[[], AbstractContextManager[str | None]] | None = None,
     ) -> dict:
-        """Revalidate all 12 checks and collect safely using Git-native non-force remove."""
+        """Revalidate all checks, emit external reconstructible manifest, and remove non-force."""
+        if expected_identity is not None:
+            try:
+                cur_st = os.lstat(wt_path)
+                if (int(cur_st.st_dev), int(cur_st.st_ino)) != tuple(expected_identity):
+                    return {
+                        "path": os.path.normpath(os.path.abspath(wt_path)),
+                        "status": "KEEP_IDENTITY_MISMATCH",
+                        "action_mode": "NONE",
+                        "actual_outcome": "RETAINED",
+                        "policy_rev": policy_rev,
+                        "allocated_bytes_removed": 0,
+                    }
+            except OSError:
+                return {
+                    "path": os.path.normpath(os.path.abspath(wt_path)),
+                    "status": "KEEP_WORKTREE_MISSING",
+                    "action_mode": "NONE",
+                    "actual_outcome": "UNKNOWN_EFFECT",
+                    "policy_rev": policy_rev,
+                    "allocated_bytes_removed": 0,
+                }
         fresh = cls.evaluate_worktree(
             wt_path,
             stale_hours=stale_hours,
             open_pr_branches=open_pr_branches,
             protected_exclusions=protected_exclusions,
             measure_size=True,
+            require_known_pr_state=require_known_pr_state,
+            require_remote_ref=require_remote_ref,
+            durable_archival_proof=durable_archival_proof,
+            block_on_incomplete_lsof=block_on_incomplete_lsof,
         )
         if fresh["decision_class"] != CLASS_B:
             return {
                 "path": fresh["path"],
                 "status": "KEEP_PROTECTED",
+                "action_mode": "NONE",
+                "actual_outcome": "RETAINED",
+                "policy_rev": policy_rev,
                 "reasons": fresh["reasons"],
                 "allocated_bytes_removed": 0,
             }
@@ -688,6 +914,9 @@ class GitWorktreeAdapter:
             return {
                 "path": fresh["path"],
                 "status": "DRY_RUN_ELIGIBLE",
+                "action_mode": "NONE",
+                "actual_outcome": "CANDIDATE_ONLY",
+                "policy_rev": policy_rev,
                 "main_repo": fresh["main_repo"],
                 "branch": fresh["branch"],
                 "allocated_bytes": fresh["allocated_bytes"],
@@ -695,36 +924,442 @@ class GitWorktreeAdapter:
             }
         main_repo = fresh["main_repo"]
         norm = fresh["path"]
+        manifest_path = ""
+        id_digest = hashlib.sha256(f"{norm}:{fresh['head']}:{fresh['branch']}:{policy_rev}".encode("utf-8")).hexdigest()
+        manifest_obj = {
+            "schema": "jualm.worktree-manifest.v1",
+            "worktree_path": norm,
+            "main_repo": main_repo,
+            "branch": fresh["branch"],
+            "head": fresh["head"],
+            "preservation_proof": fresh["checks"].get("preservation_proof", ""),
+            "policy_rev": policy_rev,
+            "identity_proof_digest": id_digest,
+            "restore_ref": fresh["branch"] or fresh["head"],
+            "created_at": _utc_now(),
+        }
+        if manifest_dir:
+            mdir = os.path.normpath(os.path.abspath(manifest_dir))
+            if jualm_discovery.path_matches_prefix(mdir, norm):
+                return {"path": norm, "status": "KEEP_UNSAFE_MANIFEST_PATH", "action_mode": "NONE", "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
+            manifest_path = os.path.join(mdir, f"wt_{id_digest[:16]}.json")
+
+        def write_manifest() -> None:
+            if manifest_path:
+                os.makedirs(os.path.dirname(manifest_path), mode=0o700, exist_ok=True)
+                with open(manifest_path, "w", encoding="utf-8") as manifest_file:
+                    os.fchmod(manifest_file.fileno(), 0o600)
+                    manifest_file.write(json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n")
+                    manifest_file.flush()
+                    os.fsync(manifest_file.fileno())
+
+        try:
+            vfs_before = os.statvfs(os.path.dirname(norm))
+            free_before = int(vfs_before.f_bavail * vfs_before.f_frsize)
+        except OSError:
+            free_before = None
+
         # NEVER use --force! NEVER delete the branch!
         if fresh["registered"] and main_repo and os.path.isdir(main_repo):
-            r = _run_git(main_repo, ["worktree", "remove", "--", norm], timeout=60.0)
+            with removal_guard() if removal_guard else nullcontext(None) as blocker:
+                if blocker:
+                    return {
+                        "path": norm, "status": "KEEP_PRE_REMOVE_AUTHORITY_CHANGED",
+                        "action_mode": "NONE", "actual_outcome": "RETAINED",
+                        "policy_rev": policy_rev, "reasons": [blocker],
+                        "allocated_bytes_removed": 0,
+                    }
+                write_manifest()
+                r = _run_git(main_repo, ["worktree", "remove", "--", norm], timeout=60.0)
             if r.returncode != 0:
                 return {
                     "path": norm,
                     "status": "KEEP_GIT_WORKTREE_REMOVE_REFUSED",
+                    "action_mode": "NONE",
+                    "actual_outcome": "RETAINED",
+                    "policy_rev": policy_rev,
+                    "manifest_path": manifest_path,
+                    "identity_proof_digest": id_digest,
                     "error": (r.stderr or r.stdout).strip()[:300],
                     "allocated_bytes_removed": 0,
                 }
+            # Verify absent from filesystem AND unregistered in native git worktree list!
+            post_table = cls._parse_worktree_list(main_repo)
+            if os.path.lexists(norm) or os.path.realpath(norm) in post_table:
+                return {
+                    "path": norm,
+                    "status": "KEEP_POST_REMOVE_STILL_PRESENT",
+                    "action_mode": "PERMANENT_DELETE",
+                    "actual_outcome": "UNKNOWN_EFFECT",
+                    "policy_rev": policy_rev,
+                    "manifest_path": manifest_path,
+                    "identity_proof_digest": id_digest,
+                    "allocated_bytes_removed": 0,
+                }
+            try:
+                vfs_after = os.statvfs(os.path.dirname(norm))
+                free_after = int(vfs_after.f_bavail * vfs_after.f_frsize)
+            except OSError:
+                free_after = None
+            free_delta = (free_after - free_before) if (free_before is not None and free_after is not None) else None
             return {
                 "path": norm,
                 "status": "COLLECTED_GIT_WORKTREE",
+                "action_mode": "PERMANENT_DELETE",
+                "actual_outcome": "PERMANENTLY_DELETED",
+                "policy_rev": policy_rev,
+                "manifest_path": manifest_path,
+                "identity_proof_digest": id_digest,
+                "trash_moved": False,
                 "main_repo": main_repo,
                 "branch_preserved": fresh["branch"],
                 "logical_bytes_removed": fresh["logical_bytes"],
                 "allocated_bytes_removed": fresh["allocated_bytes"],
+                "free_delta_bytes": free_delta,
+                "causal_reclaim_bytes": free_delta if (free_delta is not None and free_delta > 0) else None,
             }
+        if removal_guard is not None:
+            return {"path": norm, "status": "KEEP_WORKTREE_UNREGISTERED", "actual_outcome": "RETAINED"}
         # Clean orphan worktree whose commit is verified in main_repo
+        write_manifest()
         _files, alloc_rm = _safe_remove_directory_tree(norm, protected_exclusions=protected_exclusions)
         if main_repo and os.path.isdir(main_repo):
             _run_git(main_repo, ["worktree", "prune"], timeout=15.0)
         return {
             "path": norm,
             "status": "COLLECTED_ORPHAN_WORKTREE",
+            "action_mode": "PERMANENT_DELETE",
+            "actual_outcome": "PERMANENTLY_DELETED",
+            "policy_rev": policy_rev,
+            "manifest_path": manifest_path,
+            "identity_proof_digest": id_digest,
+            "trash_moved": False,
             "main_repo": main_repo,
             "branch_preserved": fresh["branch"],
             "logical_bytes_removed": fresh["logical_bytes"],
             "allocated_bytes_removed": max(alloc_rm, fresh["allocated_bytes"]),
         }
+
+    @classmethod
+    def bind_worktree(
+        cls,
+        broker: jualm.JualmBroker,
+        *,
+        worktree_path: str,
+        task_id: str,
+        session_id: str = "",
+        generation: int = 1,
+        retirement_intent: bool = True,
+        durable_archival_proof: str = "",
+        policy_rev: int = 1,
+    ) -> dict:
+        """Bind an authorized secondary git worktree to a tracked task/generation in SQLite."""
+        norm = os.path.normpath(os.path.abspath(worktree_path))
+        st = os.lstat(norm)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise jualm.JualmError("worktree_not_physical_dir", norm)
+        main_repo, _cg, _wg = cls._resolve_main_repo(norm)
+        if not main_repo:
+            raise jualm.JualmError("worktree_main_repo_unresolvable", norm)
+        r_head = _run_git(norm, ["rev-parse", "--verify", "HEAD"], timeout=8.0)
+        head_sha = r_head.stdout.strip() if r_head.returncode == 0 else ""
+        r_br = _run_git(norm, ["symbolic-ref", "--short", "HEAD"], timeout=8.0)
+        branch = r_br.stdout.strip() if r_br.returncode == 0 else ""
+        vol_uuid = jualm_discovery.get_volume_uuid(norm)
+        wid = "wt_" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+        repo_id = "repo_" + hashlib.sha256(os.path.realpath(main_repo).encode("utf-8")).hexdigest()[:12]
+        now = _utc_now()
+        with broker._tx() as conn:
+            jualm_discovery.ensure_v2_schema(conn)
+            conn.execute(
+                "INSERT INTO worktree_binding("
+                "worktree_id,repo_id,worktree_path,main_repo_path,volume_uuid,dev,ino,root_relpath,"
+                "head_sha,branch,task_id,session_id,generation,state,retirement_intent,proof_digest,"
+                "reason,manifest_path,policy_rev,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'BOUND_ACTIVE',?,?,?,?,?,?) "
+                "ON CONFLICT(worktree_id) DO UPDATE SET "
+                "dev=excluded.dev, ino=excluded.ino, head_sha=excluded.head_sha, branch=excluded.branch, "
+                "task_id=excluded.task_id, session_id=excluded.session_id, generation=excluded.generation, "
+                "state='BOUND_ACTIVE', retirement_intent=excluded.retirement_intent, "
+                "proof_digest=excluded.proof_digest, policy_rev=excluded.policy_rev, updated_at=excluded.updated_at",
+                (
+                    wid, repo_id, norm, main_repo, vol_uuid, int(st.st_dev), int(st.st_ino),
+                    os.path.basename(norm), head_sha, branch, task_id, session_id, int(generation),
+                    1 if retirement_intent else 0, durable_archival_proof, "", "", int(policy_rev), now,
+                ),
+            )
+            return dict(conn.execute("SELECT * FROM worktree_binding WHERE worktree_id=?", (wid,)).fetchone())
+
+    @classmethod
+    def evaluate_retirement(
+        cls,
+        broker: jualm.JualmBroker,
+        worktree_id: str,
+        *,
+        open_pr_branches: set[str] | None = None,
+        durable_archival_proof: str = "",
+        stale_hours: float = 0.0,
+        require_known_pr_state: bool = True,
+        require_remote_ref: bool = True,
+        require_complete_lsof: bool = True,
+    ) -> dict:
+        """Verify all PSI-01/PSI-11/PSI-13 preconditions before retiring a bound worktree."""
+        with broker._tx() as conn:
+            jualm_discovery.ensure_v2_schema(conn)
+            wt = conn.execute("SELECT * FROM worktree_binding WHERE worktree_id=?", (worktree_id,)).fetchone()
+            if wt is None:
+                raise jualm.JualmError("unknown_worktree_binding", worktree_id)
+            wt = dict(wt)
+            gpause = bool(broker._get_policy(conn, "global_pause").get("paused", False))
+            exclusions = [r["path"] for r in conn.execute("SELECT path FROM protected_exclusions").fetchall()]
+            cat_row = conn.execute("SELECT * FROM category_policies WHERE category='merged_clean_worktrees'").fetchone()
+            cat_pol = dict(cat_row) if cat_row else {"mode": "review_only", "collection_mode": "permanent_delete", "policy_rev": 1}
+            tl_row = conn.execute("SELECT * FROM task_lifecycle WHERE task_id=?", (wt["task_id"],)).fetchone()
+            tl = dict(tl_row) if tl_row else None
+            vol_paused = False
+            for vp in conn.execute("SELECT mount_path FROM volume_targets WHERE paused=1").fetchall():
+                try:
+                    if int(os.stat(vp["mount_path"]).st_dev) == int(wt["dev"]):
+                        vol_paused = True
+                        break
+                except OSError:
+                    continue
+            active_claims = conn.execute(
+                "SELECT COUNT(*) AS c FROM leases WHERE session_id=? AND state IN ('active','expired')",
+                (wt["session_id"],),
+            ).fetchone()["c"] if wt["session_id"] else 0
+
+        blockers: list[str] = []
+        if gpause:
+            blockers.append("global_pause_active")
+        if vol_paused:
+            blockers.append("volume_paused")
+        policy_blocker = _permanent_delete_policy_blocker(cat_pol, wt["worktree_path"], wt["dev"])
+        if policy_blocker:
+            blockers.append(policy_blocker)
+        if not wt["retirement_intent"]:
+            blockers.append("missing_retirement_intent")
+        if tl is None:
+            blockers.append("task_lifecycle_missing")
+        else:
+            if int(tl["generation"]) != int(wt["generation"]):
+                blockers.append("task_generation_mismatch")
+            if tl["terminal_state"] not in ("COMPLETED", "ABANDONED_AUTHORIZED"):
+                blockers.append(f"task_not_terminal:{tl['terminal_state']}")
+        if active_claims > 0:
+            blockers.append("active_or_expired_session_leases")
+
+        eff_proof = durable_archival_proof or wt.get("proof_digest") or ""
+        ev = cls.evaluate_worktree(
+            wt["worktree_path"],
+            stale_hours=stale_hours,
+            open_pr_branches=open_pr_branches,
+            protected_exclusions=exclusions,
+            measure_size=True,
+            require_known_pr_state=require_known_pr_state,
+            require_remote_ref=require_remote_ref,
+            durable_archival_proof=eff_proof,
+            block_on_incomplete_lsof=require_complete_lsof,
+        )
+        if ev["decision_class"] != CLASS_B:
+            blockers.extend(ev["reasons"])
+        eligible = len(blockers) == 0
+        new_state = "ELIGIBLE" if eligible else "RETAINED_WITH_REASON"
+        with broker._tx() as conn:
+            conn.execute(
+                "UPDATE worktree_binding SET state=?, reason=?, updated_at=? WHERE worktree_id=?",
+                (new_state, "" if eligible else ",".join(blockers[:5]), _utc_now(), worktree_id),
+            )
+        return {
+            "worktree_id": worktree_id,
+            "worktree_path": wt["worktree_path"],
+            "eligible": eligible,
+            "state": new_state,
+            "policy_rev": int(cat_pol.get("policy_rev") or 1),
+            "blockers": blockers,
+            "evaluation": ev,
+        }
+
+    @classmethod
+    def execute_retirement(
+        cls,
+        broker: jualm.JualmBroker,
+        *,
+        worktree_id: str,
+        expected_identity: tuple[int, int] | None = None,
+        expected_generation: int | None = None,
+        expected_policy_rev: int | None = None,
+        open_pr_branches: set[str] | None = None,
+        durable_archival_proof: str = "",
+        stale_hours: float = 0.0,
+        require_known_pr_state: bool = True,
+        require_remote_ref: bool = True,
+        require_complete_lsof: bool = True,
+    ) -> dict:
+        """Execute fenced, permanent non-force retirement for a verified cooperative worktree."""
+        lock_path = os.path.join(broker.state_dir, f"wt_retire_{worktree_id}.lock")
+        os.makedirs(broker.state_dir, mode=0o700, exist_ok=True)
+        lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            try:
+                import fcntl as _fcntl
+                _fcntl.flock(lfd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {"worktree_id": worktree_id, "status": "KEEP_RETIREMENT_LOCK_BUSY", "action_mode": "NONE", "actual_outcome": "RETAINED"}
+            ev_res = cls.evaluate_retirement(
+                broker,
+                worktree_id,
+                open_pr_branches=open_pr_branches,
+                durable_archival_proof=durable_archival_proof,
+                stale_hours=stale_hours,
+                require_known_pr_state=require_known_pr_state,
+                require_remote_ref=require_remote_ref,
+                require_complete_lsof=require_complete_lsof,
+            )
+            pol_rev = int(ev_res["policy_rev"])
+            with broker._tx() as conn:
+                wt = dict(conn.execute("SELECT * FROM worktree_binding WHERE worktree_id=?", (worktree_id,)).fetchone())
+                exclusions = [r["path"] for r in conn.execute("SELECT path FROM protected_exclusions").fetchall()]
+            if expected_generation is not None and int(wt["generation"]) != int(expected_generation):
+                return {"worktree_id": worktree_id, "status": "KEEP_GENERATION_MISMATCH", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev}
+            if expected_policy_rev is not None and pol_rev != int(expected_policy_rev):
+                return {"worktree_id": worktree_id, "status": "KEEP_POLICY_REV_MISMATCH", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev}
+            if not ev_res["eligible"]:
+                return {"worktree_id": worktree_id, "status": "KEEP_BLOCKED", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "blockers": ev_res["blockers"]}
+            if int(wt["policy_rev"]) != pol_rev:
+                return {"worktree_id": worktree_id, "status": "KEEP_POLICY_REV_MISMATCH", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev}
+
+            eff_identity = expected_identity or (int(wt["dev"]), int(wt["ino"]))
+            retiring_at = _utc_now()
+            with broker._tx() as conn:
+                cas = conn.execute(
+                    "UPDATE worktree_binding SET state='RETIRING', updated_at=? "
+                    "WHERE worktree_id=? AND state='ELIGIBLE' AND updated_at=?",
+                    (retiring_at, worktree_id, wt["updated_at"]),
+                )
+                if cas.rowcount != 1:
+                    return {"worktree_id": worktree_id, "status": "KEEP_CAS_CONFLICT", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev}
+
+            @contextmanager
+            def authorize_native_removal():
+                # Hold the broker lock through Git removal so policy writers cannot interleave.
+                with broker._tx() as conn:
+                    policy = conn.execute("SELECT * FROM category_policies WHERE category='merged_clean_worktrees'").fetchone()
+                    live = conn.execute("SELECT * FROM worktree_binding WHERE worktree_id=?", (worktree_id,)).fetchone()
+                    denial = "worktree_binding_changed"
+                    if policy is None or int(policy["policy_rev"]) != pol_rev:
+                        denial = "policy_revision_changed"
+                    elif live is not None and live["state"] == "RETIRING" and live["updated_at"] == retiring_at and all(
+                        live[key] == wt[key] for key in ("generation", "task_id", "session_id", "retirement_intent", "policy_rev", "dev", "ino")
+                    ):
+                        denial = _permanent_delete_policy_blocker(dict(policy), wt["worktree_path"], wt["dev"])
+                        task = conn.execute("SELECT generation, terminal_state FROM task_lifecycle WHERE task_id=?", (wt["task_id"],)).fetchone()
+                        claims = conn.execute(
+                            "SELECT 1 FROM leases WHERE session_id=? AND state IN ('active','expired') LIMIT 1",
+                            (wt["session_id"],),
+                        ).fetchone()
+                        if task is None or task["generation"] != wt["generation"] or task["terminal_state"] not in ("COMPLETED", "ABANDONED_AUTHORIZED") or claims:
+                            denial = "task_or_lease_state_changed"
+                        elif broker._get_policy(conn, "global_pause").get("paused", False):
+                            denial = "global_pause_active"
+                        else:
+                            try:
+                                current = os.lstat(wt["worktree_path"])
+                                if (current.st_dev, current.st_ino) != eff_identity:
+                                    denial = "worktree_identity_changed"
+                            except OSError:
+                                denial = "worktree_identity_unverifiable"
+                            paused_or_excluded = conn.execute(
+                                "SELECT mount_path AS path FROM volume_targets WHERE paused=1 UNION SELECT path FROM protected_exclusions"
+                            )
+                            if any(jualm_discovery.path_matches_prefix(wt["worktree_path"], item["path"]) for item in paused_or_excluded):
+                                denial = "worktree_paused_or_excluded"
+                    yield denial
+
+            col = cls.collect_worktree(
+                wt["worktree_path"],
+                stale_hours=stale_hours,
+                open_pr_branches=open_pr_branches,
+                protected_exclusions=exclusions,
+                dry_run=False,
+                manifest_dir=os.path.join(broker.state_dir, "manifests"),
+                policy_rev=pol_rev,
+                expected_identity=eff_identity,
+                require_known_pr_state=require_known_pr_state,
+                require_remote_ref=require_remote_ref,
+                durable_archival_proof=durable_archival_proof or wt.get("proof_digest") or "",
+                block_on_incomplete_lsof=require_complete_lsof,
+                removal_guard=authorize_native_removal,
+            )
+            now_done = _utc_now()
+            op_id = "op_wt_" + hashlib.sha256(f"{worktree_id}:{now_done}".encode("utf-8")).hexdigest()[:16]
+            rcpt_id = "rcpt_wt_" + hashlib.sha256(f"{op_id}:{worktree_id}".encode("utf-8")).hexdigest()[:16]
+            final_state = "RETIRED" if col.get("actual_outcome") == "PERMANENTLY_DELETED" else col.get("actual_outcome", "RETAINED_WITH_REASON")
+            if final_state == "RETAINED":
+                final_state = "RETAINED_WITH_REASON"
+            with broker._tx() as conn:
+                finalized = conn.execute(
+                    "UPDATE worktree_binding SET state=?, proof_digest=?, manifest_path=?, reason=?, updated_at=? "
+                    "WHERE worktree_id=? AND state='RETIRING' AND updated_at=?",
+                    (
+                        final_state, col.get("identity_proof_digest", wt.get("proof_digest", "")),
+                        col.get("manifest_path", ""), col.get("status", ""), now_done, worktree_id, retiring_at,
+                    ),
+                )
+                rcpt_body = {
+                    "schema": "jualm.cleanup-receipt.v1",
+                    "schema_version": 1,
+                    "receipt_id": rcpt_id,
+                    "operation_id": op_id,
+                    "worktree_id": worktree_id,
+                    "action_mode": col.get("action_mode", "NONE"),
+                    "actual_outcome": col.get("actual_outcome", "RETAINED"),
+                    "policy_rev": pol_rev,
+                    "identity_proof_digest": col.get("identity_proof_digest", ""),
+                    "manifest_path": col.get("manifest_path", ""),
+                    "reason": col.get("status", ""),
+                    "reasons": col.get("reasons", []),
+                    "trash_moved": False,
+                    "branch_preserved": col.get("branch_preserved", wt["branch"]),
+                    "verified_removed": {
+                        "count": 1 if col.get("actual_outcome") == "PERMANENTLY_DELETED" else 0,
+                        "logical_bytes": int(col.get("logical_bytes_removed", 0)),
+                        "allocated_bytes": int(col.get("allocated_bytes_removed", 0)),
+                    },
+                    "capacity": {"free_delta_bytes": col.get("free_delta_bytes"), "causal_reclaim_bytes": col.get("causal_reclaim_bytes")},
+                    "timestamp": now_done,
+                }
+                conn.execute(
+                    "INSERT INTO receipts VALUES(?,?,?,?,?,?,?,?,?)",
+                    (rcpt_id, op_id, wt["task_id"] or worktree_id, wt["session_id"] or "worktree-retire", "git-worktree-adapter", "aps", "worktree_retirement", json.dumps(rcpt_body, sort_keys=True), now_done),
+                )
+            col["worktree_id"] = worktree_id
+            col["operation_id"] = op_id
+            col["receipt_id"] = rcpt_id
+            if finalized.rowcount == 1:
+                col["binding_state"] = final_state
+            return col
+        finally:
+            try:
+                import fcntl as _fcntl
+                _fcntl.flock(lfd, _fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lfd)
+
+    @classmethod
+    def restore_retired_worktree(cls, *, manifest_path: str, dest_path: str | None = None) -> dict:
+        """Restore a retired clean worktree deterministically from its external manifest."""
+        mpath = os.path.normpath(os.path.abspath(manifest_path))
+        data = json.loads(Path(mpath).read_text(encoding="utf-8"))
+        target = os.path.normpath(os.path.abspath(dest_path or data["worktree_path"]))
+        if os.path.lexists(target):
+            raise jualm.JualmError("restore_target_already_exists", target)
+        os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
+        r = _run_git(data["main_repo"], ["worktree", "add", "--", target, data["restore_ref"]], timeout=30.0)
+        if r.returncode != 0:
+            raise jualm.JualmError("worktree_restore_failed", (r.stderr or r.stdout).strip()[:200])
+        return {"status": "RESTORED_WORKTREE", "path": target, "main_repo": data["main_repo"], "restore_ref": data["restore_ref"]}
 
 
 # ---------------------------------------------------------------------------
@@ -988,7 +1623,12 @@ class ColimaDockerAdapter:
             total_apparent += p_app
             total_physical += p_phy
 
-            docker_info: dict = {"available": False, "build_cache_reclaimable_bytes": 0, "persistent_volumes": []}
+            docker_info: dict = {
+                "available": False,
+                "build_cache_reclaimable_bytes": 0,
+                "active_builder_running": False,
+                "persistent_volumes": [],
+            }
             sock_path = os.path.join(colima_dir, pname, "docker.sock")
             sock_ok = runner is not None
             if not sock_ok:
@@ -999,7 +1639,7 @@ class ColimaDockerAdapter:
                     sock_ok = False
             if status.lower() == "running" and sock_ok:
                 docker_bin = "docker" if runner is not None else _resolve_trusted_bin("docker")
-                denv = dict(os.environ, DOCKER_HOST=f"unix://{sock_path}")
+                denv = _local_docker_environment(sock_path)
                 try:
                     rdf = exec_fn([docker_bin, "system", "df", "--format", "{{json .}}"], env=denv, timeout=10.0)
                     if rdf.returncode == 0 and rdf.stdout.strip():
@@ -1018,6 +1658,16 @@ class ColimaDockerAdapter:
                                     reclaimable_build_cache_bytes += rec_b
                             except ValueError:
                                 continue
+                    rps = exec_fn([docker_bin, "ps", "--filter", "status=running", "--format", "{{json .}}"], env=denv, timeout=8.0)
+                    if rps.returncode == 0 and rps.stdout.strip():
+                        for ln in rps.stdout.splitlines():
+                            ln = ln.strip()
+                            if not ln:
+                                continue
+                            low_ln = ln.lower()
+                            if "buildx" in low_ln or "buildkit" in low_ln:
+                                docker_info["active_builder_running"] = True
+                                break
                     rvol = exec_fn([docker_bin, "volume", "ls", "--format", "{{json .}}"], env=denv, timeout=10.0)
                     if rvol.returncode == 0 and rvol.stdout.strip():
                         for ln in rvol.stdout.splitlines():
@@ -1047,6 +1697,17 @@ class ColimaDockerAdapter:
                 prof_decision = CLASS_D
                 prof_reason = "running_colima_profile_protected_only_unused_build_cache_eligible"
 
+            host_avail = None
+            try:
+                vfs = os.statvfs(colima_dir if os.path.exists(colima_dir) else home_dir)
+                host_avail = int(vfs.f_bavail * vfs.f_frsize)
+            except OSError:
+                host_avail = None
+
+            bc_reclaim = int(docker_info["build_cache_reclaimable_bytes"])
+            active_builder = bool(docker_info["active_builder_running"])
+            bc_class = CLASS_A if (bc_reclaim > 0 and not active_builder) else CLASS_D
+
             profile_reports.append(
                 {
                     "profile": pname,
@@ -1054,11 +1715,15 @@ class ColimaDockerAdapter:
                     "configured_disk_bytes": int(prof.get("disk", 0)),
                     "apparent_virtual_bytes": p_app,
                     "physical_allocated_bytes": p_phy,
+                    "guest_logical_bytes": p_app,
+                    "guest_reclaimable_bytes": bc_reclaim,
+                    "host_sparse_allocated_bytes": p_phy,
+                    "host_statvfs_available_bytes": host_avail,
                     "disks": disk_files,
                     "decision_class": prof_decision,
                     "reason": prof_reason,
                     "docker": docker_info,
-                    "build_cache_decision_class": CLASS_A if docker_info["build_cache_reclaimable_bytes"] > 0 else CLASS_D,
+                    "build_cache_decision_class": bc_class,
                 }
             )
 
@@ -1069,6 +1734,9 @@ class ColimaDockerAdapter:
             "stopped_count": sum(1 for p in profile_reports if p["status"].lower() == "stopped"),
             "total_apparent_virtual_bytes": total_apparent,
             "total_physical_allocated_bytes": total_physical,
+            "guest_logical_bytes": total_apparent,
+            "guest_reclaimable_bytes": reclaimable_build_cache_bytes,
+            "host_sparse_allocated_bytes": total_physical,
             "reclaimable_docker_build_cache_bytes": reclaimable_build_cache_bytes,
             "profiles": profile_reports,
         }
@@ -1085,48 +1753,108 @@ class ColimaDockerAdapter:
     ) -> dict:
         """Safely reclaim unused Docker build cache via native ``docker builder prune``.
 
-        NEVER prunes Docker persistent volumes or deletes VM disks (AT13, AT14).
+        NEVER prunes Docker persistent volumes or deletes VM disks (AT13, AT14, PSI-05).
         """
         exec_fn = runner or _run
         if not _SAFE_PROFILE_RE.fullmatch(str(profile)) or profile in (".", ".."):
-            return {"profile": str(profile), "status": "SKIPPED_INVALID_PROFILE_NAME", "reclaimed_bytes": 0}
+            return {"profile": str(profile), "status": "SKIPPED_INVALID_PROFILE_NAME", "action_mode": "NONE", "actual_outcome": "RETAINED", "reclaimed_bytes": 0}
+        if isinstance(until_hours, bool) or not isinstance(until_hours, (int, float)) or int(until_hours) <= 0:
+            return {"profile": str(profile), "status": "KEEP_UNSUPPORTED_PRUNE_FILTER", "until_hours": until_hours, "action_mode": "NONE", "actual_outcome": "RETAINED", "reclaimed_bytes": 0}
+        eff_hours = int(until_hours)
         home_dir = os.path.normpath(os.path.abspath(home or os.path.expanduser("~")))
         sock_path = os.path.join(home_dir, ".colima", profile, "docker.sock")
         if runner is None:
             try:
                 sst = os.lstat(sock_path)
                 if not stat.S_ISSOCK(sst.st_mode) or sst.st_uid != os.getuid():
-                    return {"profile": profile, "status": "SKIPPED_SOCKET_UNVERIFIED", "reclaimed_bytes": 0}
+                    return {"profile": profile, "status": "SKIPPED_SOCKET_UNVERIFIED", "action_mode": "NONE", "actual_outcome": "RETAINED", "reclaimed_bytes": 0}
             except OSError:
-                return {"profile": profile, "status": "SKIPPED_SOCKET_UNAVAILABLE", "reclaimed_bytes": 0}
-        if dry_run:
-            return {"profile": profile, "status": "DRY_RUN_DOCKER_BUILDER_PRUNE", "until_hours": until_hours, "reclaimed_bytes": 0}
+                return {"profile": profile, "status": "SKIPPED_SOCKET_UNAVAILABLE", "action_mode": "NONE", "actual_outcome": "RETAINED", "reclaimed_bytes": 0}
         docker_bin = "docker" if runner is not None else _resolve_trusted_bin("docker")
-        denv = dict(os.environ, DOCKER_HOST=f"unix://{sock_path}")
-        r = exec_fn(
-            [docker_bin, "builder", "prune", "--force", "--filter", f"until={max(1, int(until_hours))}h"],
-            env=denv,
-            timeout=120.0,
-        )
+        denv = _local_docker_environment(sock_path)
+        try:
+            rps = exec_fn([docker_bin, "ps", "--filter", "status=running", "--format", "{{json .}}"], env=denv, timeout=8.0)
+            if rps.returncode != 0 or rps.stderr.strip():
+                return {"profile": profile, "status": "KEEP_BUILDER_INSPECTION_UNVERIFIED",
+                        "action_mode": "NONE", "actual_outcome": "RETAINED", "reclaimed_bytes": 0}
+            for line in rps.stdout.splitlines():
+                if line.strip() and ("buildx" in line.lower() or "buildkit" in line.lower()):
+                    return {"profile": profile, "status": "KEEP_ACTIVE_BUILDER_RUNNING", "action_mode": "NONE", "actual_outcome": "RETAINED", "reclaimed_bytes": 0}
+        except (OSError, subprocess.SubprocessError):
+            return {"profile": profile, "status": "KEEP_BUILDER_INSPECTION_UNVERIFIED",
+                    "action_mode": "NONE", "actual_outcome": "RETAINED", "reclaimed_bytes": 0}
+
+        if dry_run:
+            return {
+                "profile": profile,
+                "status": "DRY_RUN_DOCKER_BUILDER_PRUNE",
+                "until_hours": eff_hours,
+                "action_mode": "NONE",
+                "actual_outcome": "CANDIDATE_ONLY",
+                "trash_moved": False,
+                "reclaimed_bytes": 0,
+            }
+
+        if runner is None:
+            return {"profile": profile, "status": "KEEP_DOCKER_BUILDER_AUTHORITY_UNVERIFIED",
+                    "action_mode": "NONE", "actual_outcome": "RETAINED", "reclaimed_bytes": 0}
+
+        stat_dir = os.path.join(home_dir, ".colima") if os.path.exists(os.path.join(home_dir, ".colima")) else home_dir
+        avail_before = None
+        try:
+            vb = os.statvfs(stat_dir)
+            avail_before = int(vb.f_bavail * vb.f_frsize)
+        except OSError:
+            pass
+
+        try:
+            r = exec_fn(
+                [docker_bin, "builder", "prune", "--force", "--filter", f"until={eff_hours}h"],
+                env=denv,
+                timeout=120.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {"profile": profile, "status": "DOCKER_BUILDER_RESULT_UNVERIFIED",
+                    "action_mode": "PERMANENT_DELETE", "actual_outcome": "UNKNOWN_EFFECT", "reclaimed_bytes": 0}
         if r.returncode != 0:
-            return {"profile": profile, "status": "FAILED", "error": (r.stderr or r.stdout).strip()[:300], "reclaimed_bytes": 0}
-        reclaimed = 0
+            return {"profile": profile, "status": "FAILED", "action_mode": "PERMANENT_DELETE",
+                    "actual_outcome": "UNKNOWN_EFFECT", "error": (r.stderr or r.stdout).strip()[:300], "reclaimed_bytes": 0}
         m = re.search(r"Total:\s*([0-9.]+\s*[A-Za-z]+)", r.stdout)
-        if m:
-            reclaimed = cls._parse_docker_size(m.group(1))
+        if not m:
+            return {"profile": profile, "status": "DOCKER_BUILDER_RESULT_UNVERIFIED",
+                    "action_mode": "PERMANENT_DELETE", "actual_outcome": "UNKNOWN_EFFECT", "reclaimed_bytes": 0}
+        reclaimed = cls._parse_docker_size(m.group(1))
+        if not reclaimed:
+            return {"profile": profile, "status": "NO_DOCKER_CACHE_RECLAIMED",
+                    "action_mode": "NONE", "actual_outcome": "RETAINED", "reclaimed_bytes": 0}
+        avail_after = None
+        try:
+            va = os.statvfs(stat_dir)
+            avail_after = int(va.f_bavail * va.f_frsize)
+        except OSError:
+            pass
+        host_delta = (avail_after - avail_before) if (avail_before is not None and avail_after is not None) else None
         return {
             "profile": profile,
             "status": "COLLECTED_DOCKER_BUILD_CACHE",
+            "action_mode": "PERMANENT_DELETE",
+            "actual_outcome": "PERMANENTLY_DELETED",
+            "trash_moved": False,
             "volumes_untouched": True,
             "reclaimed_bytes": reclaimed,
+            "guest_logical_bytes": reclaimed,
+            "guest_reclaimed_bytes": reclaimed,
+            "host_sparse_allocated_bytes": None,
+            "host_statvfs_delta_bytes": host_delta,
+            "causal_reclaim_bytes": None,
         }
 
 
 # ---------------------------------------------------------------------------
-# L5-D: Build & Dependency Cache Intelligence (AT17)
+# L5-D: Build & Dependency Cache Intelligence (AT17, PSI-03, PSI-06)
 # ---------------------------------------------------------------------------
 class BuildCacheAdapter:
-    """Discover and score build/dependency caches with active-usage and regeneration-cost guards."""
+    """Discover, lease, plan same-FS reuse, and score build/dependency caches safely."""
 
     PROJECT_CACHE_RULES: tuple[tuple[str, str, tuple[str, ...], float], ...] = (
         # (relative_subpath, ecosystem, required_any_project_markers, regen_cost_score)
@@ -1142,6 +1870,133 @@ class BuildCacheAdapter:
         ("playwright-report", "playwright", ("package.json", "playwright.config.ts", "playwright.config.js"), 0.10),
         ("test-results", "test-runner", ("package.json", "playwright.config.ts", "pyproject.toml"), 0.10),
     )
+
+    @staticmethod
+    def _detect_manager_meta(project_root: str, ecosystem: str) -> dict:
+        lockfiles = (
+            ("pnpm-lock.yaml", "pnpm"),
+            ("uv.lock", "uv"),
+            ("package-lock.json", "npm"),
+            ("yarn.lock", "yarn"),
+            ("bun.lockb", "bun"),
+            ("bun.lock", "bun"),
+            ("Cargo.lock", "cargo"),
+            ("Package.resolved", "swiftpm"),
+        )
+        manager = ecosystem
+        lock_sha = ""
+        lock_name = ""
+        for fname, mgr in lockfiles:
+            fp = os.path.join(project_root, fname)
+            if os.path.isfile(fp) and not os.path.islink(fp):
+                manager = mgr
+                lock_name = fname
+                try:
+                    lock_sha = hashlib.sha256(Path(fp).read_bytes()).hexdigest()
+                except OSError:
+                    lock_sha = ""
+                break
+        abi_key = f"{os.uname().sysname.lower()}:{os.uname().machine.lower()}"
+        return {
+            "package_manager": manager,
+            "lockfile": lock_name,
+            "lockfile_sha256": lock_sha,
+            "abi_key": abi_key,
+        }
+
+    @classmethod
+    def acquire_cache_lease(
+        cls,
+        broker: jualm.JualmBroker,
+        *,
+        cache_path: str,
+        task_id: str,
+        generation: int = 1,
+        lockfile_sha: str = "",
+        abi_key: str = "",
+        ttl_seconds: int = 3600,
+    ) -> dict:
+        norm = os.path.normpath(os.path.abspath(cache_path))
+        now_iso = _utc_now()
+        exp = time.time() + max(60, int(ttl_seconds))
+        with broker._tx() as conn:
+            jualm_discovery.ensure_v2_schema(conn)
+            norm = os.path.realpath(norm)
+            if not os.path.exists(norm):
+                raise jualm.JualmError("cache_path_missing", norm)
+            vol_uuid = jualm_discovery.get_volume_uuid(norm)
+            ckey = hashlib.sha256(f"{vol_uuid}:{norm}".encode("utf-8")).hexdigest()[:24]
+            lid = "cl_" + hashlib.sha256(f"{ckey}:{task_id}:{time.time_ns()}".encode("utf-8")).hexdigest()[:16]
+            conn.execute(
+                "INSERT INTO cache_lease VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (lid, ckey, norm, vol_uuid, task_id, int(generation), lockfile_sha, abi_key, "ACTIVE", exp, now_iso, now_iso),
+            )
+            return dict(conn.execute("SELECT * FROM cache_lease WHERE lease_id=?", (lid,)).fetchone())
+
+    @classmethod
+    def release_cache_lease(cls, broker: jualm.JualmBroker, lease_id: str) -> dict:
+        with broker._tx() as conn:
+            jualm_discovery.ensure_v2_schema(conn)
+            cur = conn.execute("UPDATE cache_lease SET state='RELEASED', updated_at=? WHERE lease_id=?", (_utc_now(), lease_id))
+            if cur.rowcount == 0:
+                raise jualm.JualmError("unknown_cache_lease", lease_id)
+            return dict(conn.execute("SELECT * FROM cache_lease WHERE lease_id=?", (lease_id,)).fetchone())
+
+    @classmethod
+    def plan_same_fs_dependency_reuse(
+        cls,
+        *,
+        project_root: str,
+        store_path: str,
+        expected_lockfile_sha: str = "",
+        expected_abi_key: str = "",
+        allow_manager_migration: bool = False,
+    ) -> dict:
+        """Validate native pnpm/uv same-filesystem store/cache reuse without cross-FS copy or npm->pnpm migration."""
+        pnorm = os.path.normpath(os.path.abspath(project_root))
+        snorm = os.path.normpath(os.path.abspath(store_path))
+        if not os.path.isdir(pnorm) or os.path.islink(pnorm) or not os.path.isdir(snorm) or os.path.islink(snorm):
+            return {"eligible": False, "same_filesystem": False, "reason": "missing_or_symlink_directory"}
+        meta = cls._detect_manager_meta(pnorm, "unknown")
+        mgr = meta["package_manager"]
+        if mgr not in ("pnpm", "uv"):
+            if not allow_manager_migration:
+                return {"eligible": False, "package_manager": mgr, "reason": "no_implicit_manager_migration", "hardlink_mutable_outputs_forbidden": True}
+        try:
+            pst = os.lstat(pnorm)
+            sst = os.lstat(snorm)
+        except OSError as exc:
+            return {"eligible": False, "same_filesystem": False, "reason": f"stat_failed:{exc}"}
+        same_dev = int(pst.st_dev) == int(sst.st_dev)
+        p_uuid = jualm_discovery.get_volume_uuid(pnorm)
+        s_uuid = jualm_discovery.get_volume_uuid(snorm)
+        same_fs = bool(same_dev and (not p_uuid or not s_uuid or p_uuid == s_uuid))
+        if not same_fs:
+            return {
+                "eligible": False,
+                "same_filesystem": False,
+                "package_manager": mgr,
+                "project_volume_uuid": p_uuid,
+                "store_volume_uuid": s_uuid,
+                "reason": "cross_filesystem_link_refused",
+                "hardlink_mutable_outputs_forbidden": True,
+            }
+        if expected_lockfile_sha and meta["lockfile_sha256"] != expected_lockfile_sha:
+            return {"eligible": False, "same_filesystem": True, "package_manager": mgr, "reason": "lockfile_sha_mismatch"}
+        if expected_abi_key and meta["abi_key"] != expected_abi_key:
+            return {"eligible": False, "same_filesystem": True, "package_manager": mgr, "reason": "abi_key_mismatch"}
+        rec_env = {"PNPM_STORE_DIR": snorm} if mgr == "pnpm" else ({"UV_CACHE_DIR": snorm, "UV_LINK_MODE": "hardlink"} if mgr == "uv" else {})
+        return {
+            "eligible": True,
+            "same_filesystem": True,
+            "package_manager": mgr,
+            "lockfile_sha256": meta["lockfile_sha256"],
+            "abi_key": meta["abi_key"],
+            "volume_uuid": p_uuid,
+            "recommended_env": rec_env,
+            "hardlink_mutable_outputs_forbidden": True,
+            "reason": "verified_same_fs_native_reuse",
+        }
 
     @classmethod
     def _match_project_cache_rule(cls, norm_path: str) -> tuple[str, str, float, float] | None:
@@ -1211,6 +2066,12 @@ class BuildCacheAdapter:
             norm = os.path.normpath(os.path.abspath(path))
             if norm in seen or not os.path.isdir(norm) or os.path.islink(norm):
                 return
+            try:
+                identity = os.lstat(norm)
+            except OSError:
+                return
+            if not stat.S_ISDIR(identity.st_mode):
+                return
             seen.add(norm)
             reasons: list[str] = []
             denied, deny_reason = jualm_intelligence.hard_deny_check(norm, protected_exclusions=protected_exclusions)
@@ -1235,14 +2096,26 @@ class BuildCacheAdapter:
             sz = _measure_tree(norm, max_entries=50_000)
             if sz["allocated_bytes"] < 4096 and not reasons:
                 return
+            meta = cls._detect_manager_meta(real_project, ecosystem)
+            warm_floor = 64 * 1024 * 1024 if shared else 0
+            regen_sec = round(float(regen_cost) * max(10.0, sz["allocated_bytes"] / (50.0 * 1024 * 1024)), 1)
             decision = CLASS_A if not reasons else (CLASS_C if shared and not ai_model and "active_cache_or_project_in_use" not in reasons else CLASS_D)
             items.append(
                 {
                     "kind": "build_cache",
                     "path": norm,
+                    "device": identity.st_dev,
+                    "inode": identity.st_ino,
                     "project_root": real_project,
                     "ecosystem": ecosystem,
+                    "package_manager": meta["package_manager"],
+                    "lockfile_sha256": meta["lockfile_sha256"],
+                    "abi_key": meta["abi_key"],
                     "is_shared_cache": shared,
+                    "min_warm_floor_bytes": warm_floor,
+                    "regen_seconds_est": regen_sec,
+                    "bandwidth_risk": "high" if (shared and regen_cost >= 0.6) else "low",
+                    "offline_risk": "high" if (shared and regen_cost >= 0.6) else "low",
                     "age_hours": round(age_h, 2),
                     "regen_cost_score": regen_cost,
                     "logical_bytes": sz["logical_bytes"],
@@ -1315,41 +2188,181 @@ class BuildCacheAdapter:
         }
 
     @classmethod
-    def collect_cache(cls, cache_path: str, *, stale_hours: float = 72.0, protected_exclusions: list[str] | tuple[str, ...] = (), dry_run: bool = False) -> dict:
+    def collect_cache(
+        cls,
+        cache_path: str,
+        *,
+        stale_hours: float = 72.0,
+        protected_exclusions: list[str] | tuple[str, ...] = (),
+        dry_run: bool = False,
+        broker: jualm.JualmBroker | None = None,
+        keep_warm_floor_bytes: int = 0,
+        expected_policy_rev: int | None = None,
+        expected_identity: tuple[int, int] | None = None,
+    ) -> dict:
         norm = os.path.normpath(os.path.abspath(cache_path))
+
+        def retain(status: str, reason: str = "") -> dict:
+            return {"path": norm, "status": status, "reason": reason, "action_mode": "NONE",
+                    "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
+
+        def overlapping_lease(conn):
+            for lease in conn.execute("SELECT lease_id, cache_path FROM cache_lease WHERE state IN ('ACTIVE','EXPIRED')"):
+                lease_path = os.path.realpath(lease["cache_path"])
+                cache = os.path.realpath(norm)
+                if jualm_discovery.path_matches_prefix(cache, lease_path) or jualm_discovery.path_matches_prefix(lease_path, cache):
+                    return lease["lease_id"]
+            return None
+
+        if broker is None and not dry_run:
+            return retain("KEEP_CACHE_COLLECTOR_AUTHORITY_MISSING")
+        try:
+            before = os.lstat(norm)
+        except OSError:
+            return retain("KEEP_CACHE_IDENTITY_UNVERIFIABLE")
+        identity = (before.st_dev, before.st_ino)
+        if not stat.S_ISDIR(before.st_mode) or (expected_identity is not None and identity != expected_identity):
+            return retain("KEEP_CACHE_IDENTITY_CHANGED")
         denied, deny_reason = jualm_intelligence.hard_deny_check(norm, protected_exclusions=protected_exclusions)
         if denied:
-            return {"path": norm, "status": "KEEP_HARD_DENY", "reason": deny_reason, "allocated_bytes_removed": 0}
+            return {"path": norm, "status": "KEEP_HARD_DENY", "reason": deny_reason, "action_mode": "NONE", "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
         cloud, cloud_reason = jualm_discovery.is_cloud_only_or_synced(norm)
         if cloud:
-            return {"path": norm, "status": "KEEP_CLOUD_PROTECTED", "reason": cloud_reason, "allocated_bytes_removed": 0}
+            return {"path": norm, "status": "KEEP_CLOUD_PROTECTED", "reason": cloud_reason, "action_mode": "NONE", "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
         rule_match = cls._match_project_cache_rule(norm)
         if rule_match is None:
-            return {"path": norm, "status": "KEEP_UNVERIFIED_NON_CACHE_PATH", "allocated_bytes_removed": 0}
+            return {"path": norm, "status": "KEEP_UNVERIFIED_NON_CACHE_PATH", "action_mode": "NONE", "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
+        policy = None
+        if broker is not None:
+            with broker._tx() as conn:
+                jualm_discovery.ensure_v2_schema(conn)
+                lease_id = overlapping_lease(conn)
+                if lease_id:
+                    return {**retain("KEEP_ACTIVE_CACHE_LEASE"), "lease_id": lease_id}
+                row = conn.execute("SELECT * FROM category_policies WHERE category='build_caches'").fetchone()
+                policy = dict(row) if row else {}
+                if not dry_run:
+                    blocker = _permanent_delete_policy_blocker(policy, norm, before.st_dev)
+                    if blocker:
+                        return retain("KEEP_CACHE_POLICY_REFUSED", blocker)
+                    if expected_policy_rev is not None and policy["policy_rev"] != expected_policy_rev:
+                        return retain("KEEP_CACHE_POLICY_REFUSED", "policy_revision_changed")
         proj_root, _eco, _cost, extra_stale = rule_match
-        eff_stale = max(float(stale_hours), extra_stale)
-        active_cwds, live_ps = _live_process_snapshot()
+        eff_stale = max(float(stale_hours), extra_stale, (policy or {}).get("min_stale_hours", 0))
+        active_cwds, live_ps, process_complete = _live_process_snapshot_with_status()
+        if not dry_run and (not process_complete or not live_ps):
+            return retain("KEEP_CACHE_PROCESS_INSPECTION_UNVERIFIED")
         if _is_path_active(norm, active_cwds, live_ps) or _is_path_active(proj_root, active_cwds, live_ps):
-            return {"path": norm, "status": "KEEP_ACTIVE_IN_USE", "allocated_bytes_removed": 0}
+            return {"path": norm, "status": "KEEP_ACTIVE_IN_USE", "action_mode": "NONE", "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
         if os.path.exists(os.path.join(norm, ".git")):
-            return {"path": norm, "status": "KEEP_GIT_ROOT_REFUSED", "allocated_bytes_removed": 0}
+            return {"path": norm, "status": "KEEP_GIT_ROOT_REFUSED", "action_mode": "NONE", "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
         try:
             age_h, truncated = cls._scan_cache_recency(norm)
         except OSError:
-            return {"path": norm, "status": "KEEP_RECENCY_UNVERIFIABLE", "allocated_bytes_removed": 0}
+            return {"path": norm, "status": "KEEP_RECENCY_UNVERIFIABLE", "action_mode": "NONE", "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
         if truncated or age_h < eff_stale:
-            return {"path": norm, "status": "KEEP_RECENT_OR_TRUNCATED", "age_hours": round(age_h, 2), "allocated_bytes_removed": 0}
+            return {"path": norm, "status": "KEEP_RECENT_OR_TRUNCATED", "age_hours": round(age_h, 2), "action_mode": "NONE", "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
         sz = _measure_tree(norm, max_entries=50_000)
+        if not sz["complete"]:
+            return retain("KEEP_CACHE_SCAN_UNVERIFIABLE")
+        if keep_warm_floor_bytes > 0:
+            return {"path": norm, "status": "KEEP_BELOW_WARM_FLOOR", "allocated_bytes": sz["allocated_bytes"], "action_mode": "NONE", "actual_outcome": "RETAINED", "allocated_bytes_removed": 0}
         if dry_run:
-            return {"path": norm, "status": "DRY_RUN_ELIGIBLE", "allocated_bytes": sz["allocated_bytes"], "allocated_bytes_removed": 0}
-        files_rm, alloc_rm = _safe_remove_directory_tree(norm, forbid_git=True, protected_exclusions=protected_exclusions)
-        return {
-            "path": norm,
-            "status": "COLLECTED_BUILD_CACHE",
-            "files_removed": files_rm,
-            "logical_bytes_removed": sz["logical_bytes"],
-            "allocated_bytes_removed": alloc_rm,
-        }
+            return {"path": norm, "status": "DRY_RUN_ELIGIBLE", "allocated_bytes": sz["allocated_bytes"], "action_mode": "NONE", "actual_outcome": "CANDIDATE_ONLY", "trash_moved": False, "allocated_bytes_removed": 0}
+        avail_before = None
+        parent_dir = os.path.dirname(norm) or "/"
+        try:
+            vb = os.statvfs(parent_dir)
+            avail_before = int(vb.f_bavail * vb.f_frsize)
+        except OSError:
+            pass
+        with broker._tx() as conn:
+            row = conn.execute("SELECT * FROM category_policies WHERE category='build_caches'").fetchone()
+            if row is None or dict(row) != policy or broker._get_policy(conn, "global_pause").get("paused", False):
+                return retain("KEEP_CACHE_POLICY_REFUSED", "policy_changed_or_paused")
+            blocker = _permanent_delete_policy_blocker(policy, norm, before.st_dev)
+            if blocker:
+                return retain("KEEP_CACHE_POLICY_REFUSED", blocker)
+            for volume in conn.execute("SELECT mount_path FROM volume_targets WHERE paused=1"):
+                try:
+                    if os.stat(volume["mount_path"]).st_dev == before.st_dev:
+                        return retain("KEEP_CACHE_POLICY_REFUSED", "volume_paused")
+                except OSError:
+                    if jualm_discovery.path_matches_prefix(norm, volume["mount_path"]):
+                        return retain("KEEP_CACHE_POLICY_REFUSED", "volume_pause_unverifiable")
+            lease_id = overlapping_lease(conn)
+            if lease_id:
+                return {**retain("KEEP_ACTIVE_CACHE_LEASE"), "lease_id": lease_id}
+            blocker = _cache_open_file_blocker(norm)
+            if blocker:
+                return retain("KEEP_CACHE_IN_USE_OR_UNVERIFIED", blocker)
+            exclusions = (*protected_exclusions, *(row["path"] for row in conn.execute("SELECT path FROM protected_exclusions")))
+            denied, reason = jualm_intelligence.hard_deny_check(norm, protected_exclusions=exclusions)
+            if denied:
+                return retain("KEEP_HARD_DENY", reason)
+            path_key = jualm_discovery.canonical_path_key(os.path.realpath(norm))
+            cache_id = "native_cache_" + hashlib.sha256(path_key.encode()).hexdigest()
+            pending = conn.execute(
+                "SELECT op_id FROM ops WHERE artifact_id=? AND action='build_cache_unlink' "
+                "AND state IN ('native_intent','native_unknown') LIMIT 1", (cache_id,),
+            ).fetchone()
+            if pending:
+                return {**retain("KEEP_CACHE_UNKNOWN_PRIOR_EFFECT"), "operation_id": pending["op_id"]}
+
+            operation_id = "op_cache_" + hashlib.sha256(f"{cache_id}:{time.time_ns()}".encode()).hexdigest()[:24]
+            proof = json.dumps({"path": norm, "device": identity[0], "inode": identity[1]}, sort_keys=True)
+            conn.execute(
+                "INSERT INTO ops(op_id,artifact_id,action,expected_version,expected_generation,"
+                "expected_identity_json,state,created_at) VALUES(?,?,'build_cache_unlink',?,0,?,'native_intent',?)",
+                (operation_id, cache_id, policy["policy_rev"], proof, _utc_now()),
+            )
+            # Persist the intent while retaining the broker's process and file locks.
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                files_rm, alloc_rm = _safe_remove_directory_tree(
+                    norm, expected_identity=identity, forbid_git=True, protected_exclusions=exclusions,
+                )
+                if os.path.lexists(norm):
+                    raise jualm.JualmError("cache_still_present_after_removal")
+            except _DirectoryPreflightError as exc:
+                conn.execute("UPDATE ops SET state='reconciled', finished_at=? WHERE op_id=?", (_utc_now(), operation_id))
+                return retain("KEEP_CACHE_PREFLIGHT_REFUSED", exc.code)
+            except (OSError, jualm.JualmError) as exc:
+                conn.execute("UPDATE ops SET state='native_unknown', finished_at=? WHERE op_id=?", (_utc_now(), operation_id))
+                return {**retain("CACHE_REMOVE_UNVERIFIED", str(exc)), "action_mode": "PERMANENT_DELETE",
+                        "operation_id": operation_id, "actual_outcome": "UNKNOWN_EFFECT"}
+            avail_after = None
+            try:
+                va = os.statvfs(parent_dir)
+                avail_after = int(va.f_bavail * va.f_frsize)
+            except OSError:
+                pass
+            receipt = {
+                "schema": "jualm.cleanup-receipt.v1",
+                "receipt_id": operation_id.replace("op_", "rcpt_", 1),
+                "operation_id": operation_id,
+                "identity_proof_digest": hashlib.sha256(proof.encode()).hexdigest(),
+                "policy_rev": policy["policy_rev"],
+                "path": norm,
+                "status": "COLLECTED_BUILD_CACHE",
+                "action_mode": "PERMANENT_DELETE",
+                "actual_outcome": "PERMANENTLY_DELETED",
+                "trash_moved": False,
+                "files_removed": files_rm,
+                "logical_bytes_removed": sz["logical_bytes"],
+                "allocated_bytes_removed": alloc_rm,
+                "free_delta_bytes": (avail_after - avail_before) if (avail_before is not None and avail_after is not None) else None,
+                "causal_reclaim_bytes": None,
+            }
+            finished_at = _utc_now()
+            conn.execute("UPDATE ops SET state='completed', finished_at=? WHERE op_id=?", (finished_at, operation_id))
+            conn.execute(
+                "INSERT INTO receipts VALUES(?,?,?,?,?,?,?,?,?)",
+                (receipt["receipt_id"], operation_id, cache_id, "build-cache", "build-cache-adapter",
+                 "aps", "build_cache_cleanup", json.dumps(receipt, sort_keys=True), finished_at),
+            )
+            return receipt
 
 
 # ---------------------------------------------------------------------------

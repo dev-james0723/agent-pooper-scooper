@@ -1,33 +1,35 @@
-# JUALM 2.0 Engineering Specification
+# JUALM 2.0 Engineering Specification — Revision 1.1
 
 ## 1. Module Map (`src/agent_pooper_scooper/`)
 
-- `jualm.py`: L1 broker, SQLite WAL schema v1 + v2 initializer, generation-fenced unlink, quarantine restore, crash reconciliation, tool-write provenance capture, cached scratch scan, Unix socket RPC server (`JualmServer`), POD B export.
-- `jualm_discovery.py`: L2 incremental whole-machine discovery engine (`DiscoveryEngine`), persistent BFS cursors, directory-level small-file aggregation, `SF_DATALESS`/cloud-sync detection, sparse/hardlink awareness, Mac Brain read-only SQLite ingestion, coverage reporting.
-- `jualm_intelligence.py`: L3/L4 intelligence & Section 5 enrollment (`ArtifactIntelligence`, `RedundancyEngine`, `LegacyEnrollmentBroker`), deterministic provenance/content classifier, size->partial-hash->SHA-256 exact deduplicator, Merkle directory duplicates, archive-vs-extracted equivalence, versioned document supersession verifier (strict unique-content preservation check + cross-reference check), 4-class decision engine, 10-step legacy enrollment broker.
-- `jualm_adapters.py`: L5 native adapters:
-  - `GitWorktreeAdapter`: 12-point verification + `git worktree remove` (non-force) + orphan clean worktree collection.
-  - `RedundantRepoAdapter`: origin/root-commit duplicate repo detection + full branch/tag/stash/dirty/config preservation proof.
-  - `ColimaDockerAdapter`: Colima profile physical-vs-virtual disk accounting, stopped-profile safety analysis, per-profile `DOCKER_HOST` inspection, `docker builder prune` safe reclamation, persistent volume protection.
-  - `BuildCacheAdapter`: Xcode/SwiftPM/npm/pnpm/yarn/node_modules/pip/uv/venv/Cargo/Gradle/Homebrew/Next.js/Vite/Playwright/AI-model cache discovery, rebuild-cost & bandwidth scoring, active-process/FD protection.
-  - `ArchiveInstallerAdapter`: `.zip`/`.tar`/`.tgz`/`.gz`/`.dmg`/`.pkg` extraction/installation verification + standalone backup protection.
-  - `AgentArtifactAdapter`: historical Antigravity/Gemini/Codex/Claude/Grok/AC/Kynlo discovery, abandoned session detection, hard protection of transcripts/memory/credentials/skills.
-- `jualm_controller.py`: L6 autonomous closed-loop storage target controller (`StorageTargetController`), per-volume byte/percentage targets with hysteresis, priority optimization engine, 13-metric physical storage accounting (including macOS `tmutil` snapshot uncertainty), category policy engine, kill switch / per-volume pause, off-volume recovery copy staging, DB/log self-compaction, Mac Performance Controller / load-average adaptive governor, unified File Room bridge export.
-- `jualm_cli.py`: CLI subcommands (`discover`, `analyze`, `scan-worktrees`, `scan-repos`, `scan-colima`, `scan-caches`, `scan-archives`, `scan-agents`, `enroll`, `policy`, `reclaim`, `accounting`, `compact`, `bridge-export`) preserving full v1 CLI compatibility.
-- `agent_hook.py`: Non-blocking provider hooks capturing `PostToolUse`/`AfterTool` written scratch paths to fix `unobserved_unregistered` at the root.
-- `autopilot.py`: Integrates bounded JUALM 2.0 discovery and controller ticks inside `run_background_maintenance()` with zero duplicate daemons.
+- `jualm.py`: L1 broker, SQLite WAL schema v1 + v2/v21 initializer, generation-fenced permanent unlink (`trash_moved=false`, `action_mode`, `actual_outcome`), quarantine restore (non-default exception), crash reconciliation, tool-write provenance capture, cached scratch scan, Unix socket RPC server (`JualmServer`), POD B export.
+- `jualm_discovery.py`: L2 incremental whole-machine discovery engine (`DiscoveryEngine`), schema v21 migration with pre-migration `.pre-v21.bak` (`0600`) + `PRAGMA integrity_check`, persistent BFS cursors, directory-level small-file aggregation, `SF_DATALESS`/cloud-sync detection, sparse/hardlink awareness, Mac Brain read-only SQLite ingestion.
+- `jualm_intelligence.py`: L3/L4 intelligence & Section 5 enrollment (`ArtifactIntelligence`, `RedundancyEngine`, `LegacyEnrollmentBroker`), fail-closed `collection_mode` validation (`permanent_delete`, `recovery_copy_then_delete`, `disabled`), recovery headroom + SHA-256 verification before permanent source unlink, live pre-unlink pause/L1/policy-rev checks, lossless media optimization with decoded roundtrip proof.
+- `jualm_adapters.py`: L5 native subsystem adapters:
+  - `GitWorktreeAdapter`: NUL-safe `-z` porcelain parsing, recursive `O_NOFOLLOW` gitignored inspection (`protected_ignored_files`), open/unknown PR blocking (`open_pr_branches`), unverified-squash protection (`durable_archival_proof`), non-force `git worktree remove`, reconstructible manifest save/restore, and cooperative worktree binding/retirement pipeline.
+  - `RedundantRepoAdapter`: origin/root-commit duplicate repo detection preserving unique branches/tags/stashes/dirty files/hooks.
+  - `ColimaDockerAdapter`: profile + `DOCKER_HOST`/context guard, active `buildx`/`buildkit` builder inspection, 4 distinct VM/Docker size metrics, `docker builder prune` permanent cache reclamation, persistent volume and stopped VM protection.
+  - `BuildCacheAdapter`: lease-aware (`cache_lease`) cache lifecycle, warm floor (`warm_floor_bytes`), offline risk guard, same-filesystem `st_dev` `pnpm`/`uv` store compatibility metadata (zero forced manager migration).
+  - `ArchiveInstallerAdapter` & `AgentArtifactAdapter`: CRC/SHA-256 archive verification, standalone backup protection, abandoned session detection with transcripts/memory/credentials protected.
+- `jualm_controller.py`: L6 autonomous closed-loop controller (`StorageTargetController`), external mount UUID/headroom/read-only verification (no bare mount / internal spill), atomic `storage_reservation` admission/adjust/release, statistical `pressure_sample` / `forecast_pressure` (`UNKNOWN` on `< 3` samples or high dispersion, explicit GB + GiB), durable `task_lifecycle` state machine, 13-metric physical accounting, self-compaction, File Room bridge `2.1` export.
+- `jualm_cli.py`: CLI subcommands including `reserve`, `reservation-adjust`, `reservation-release`, `forecast`, `cache-lease`, `task-event`, `worktree-retire`, `worktree-restore`, `optimize-media`, and v1/v2 subcommands.
+- `cleanup_classifier.py`: Strictly read-only vendored classifier (`CANDIDATE_REVIEW_ONLY`, `cleanup_authorized=False`).
 
-## 2. File Room POD B Integration (`StorageGuardianCore`, `StorageGuardianService`, `StorageGuardianUI`)
+## 2. Additive SQLite Schema v21 Tables
 
-- `ExternalBrokerAdapter.swift`: recognizes `.jualm-root.json` alongside `.jualm-owner.json` and `.aps-store.json`.
-- `JualmEngineBridge.swift`: portable local bridge reading JUALM 2.0 bridge JSON / Unix socket / `aps jualm bridge-export`, plus optional Mac Brain read-only SQLite summary integration.
-- `GuardianModels.swift` & `GuardianPolicy.swift`: adds percentage volume targets, category auto-cleanup policies, JUALM 2.0 intelligence summaries (historical discovery, duplicates/supersession, worktrees, Colima/Docker, caches, 13-metric accounting, growth trends).
-- `StorageGuardianDashboardView.swift` & `StorageGuardianSettingsView.swift`: progressive-disclosure Storage Intelligence tab and controls with localized English & Traditional Chinese strings (`GuardianStrings.swift`).
+- Baseline v2 tables: `discovery_roots`, `discovery_cursors`, `discovery_files`, `discovery_dir_stats`, `discovery_coverage`, `intelligence_assessments`, `duplicate_groups`, `enrollment_records`, `category_policies` (extended with `collection_mode`, `policy_rev`), `volume_targets`, `protected_exclusions`, `controller_runs`, `accounting_snapshots`, `recovery_records`, `recovery_archive_records`.
+- Rev 1.1 (`schema_version = 21`) additive tables:
+  - `task_lifecycle(task_id, provider, generation, terminal_state, resume_checkpoint_ref, last_event_seq, heartbeat_at, evidence_digest, policy_rev, updated_at)`
+  - `worktree_binding(worktree_id, repo_id, volume_uuid, dev, ino, root_relpath, worktree_path, head_sha, branch, task_id, generation, state, reason, proof_digest, manifest_path, policy_rev, updated_at)`
+  - `storage_reservation(reservation_id, task_id, session_id, generation, volume_uuid, mount_path, requested_bytes, margin_bytes, committed_bytes, state, expires_at, created_at, updated_at)`
+  - `cache_lease(lease_id, cache_key, cache_path, volume_uuid, task_id, generation, lockfile_sha, abi_key, state, expires_at, created_at, updated_at)`
+  - `pressure_sample(sample_id, volume_uuid, volume_key, ts, available_bytes, total_bytes, attributed_growth_bytes, reserved_future_bytes, quality)`
 
-## 3. Security & Performance Budgets
+## 3. Permanent Delete First (`PSI-13`) Contract
 
-- Zero third-party Python dependencies (`Requires-Dist` empty).
-- Every filesystem open uses `O_NOFOLLOW` + descriptor-relative checks (`dir_fd`) + `st_uid == os.getuid()` + `st_nlink == 1` where unlinking.
-- Never follow symlinks during walks or removals; reject `..`, NUL bytes, control characters, and cross-mount traversal.
-- Bounded per-tick budgets: default discovery slice `<= 2.5s` / `4000` entries per background tick; collection batch ceilings enforced; adaptive slowdown under high host load; `os.nice` / low I/O priority respected.
-- Public repository gate (`tools/publication_gate.py`) enforced on every commit.
+- Every executed unlink or native removal writes a durable receipt containing:
+  - `action_mode`: `PERMANENT_DELETE` | `RECOVERY_COPY_THEN_DELETE` | `NONE`
+  - `actual_outcome`: `PERMANENTLY_DELETED` | `RECOVERY_COPY_THEN_DELETED` | `RETAINED` | `QUARANTINED` | `UNKNOWN_EFFECT` | `CANDIDATE_ONLY`
+  - `trash_moved`: `false` (never routes eligible cleanup through macOS Trash)
+  - `policy_rev`, `identity_proof_digest`, `verified_removed` (`logical_bytes`, `allocated_bytes`), `capacity` (`free_before_bytes`, `free_after_bytes`, `free_delta_bytes`, `causal_reclaim_bytes`).
+- Public fresh-install defaults preserve `review_only` until explicit owner opt-in.

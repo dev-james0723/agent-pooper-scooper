@@ -21,8 +21,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 import unicodedata
@@ -279,72 +281,183 @@ CREATE INDEX IF NOT EXISTS idx_enroll_target ON enrollment_records(target_path, 
 CREATE INDEX IF NOT EXISTS idx_controller_runs_time ON controller_runs(finished_at DESC);
 """
 
+SCHEMA_V21_SQL = """
+CREATE TABLE IF NOT EXISTS task_lifecycle (
+    task_id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1,
+    terminal_state TEXT NOT NULL DEFAULT 'ACTIVE',
+    resume_checkpoint_ref TEXT NOT NULL DEFAULT '',
+    last_event_seq INTEGER NOT NULL DEFAULT 0,
+    heartbeat_at REAL NOT NULL DEFAULT 0.0,
+    evidence_digest TEXT NOT NULL DEFAULT '',
+    policy_rev INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worktree_binding (
+    worktree_id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL,
+    worktree_path TEXT NOT NULL UNIQUE,
+    main_repo_path TEXT NOT NULL,
+    volume_uuid TEXT NOT NULL,
+    dev INTEGER NOT NULL,
+    ino INTEGER NOT NULL,
+    root_relpath TEXT NOT NULL DEFAULT '',
+    head_sha TEXT NOT NULL,
+    branch TEXT NOT NULL DEFAULT '',
+    task_id TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    generation INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL DEFAULT 'DISCOVERED',
+    retirement_intent INTEGER NOT NULL DEFAULT 0,
+    proof_digest TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    manifest_path TEXT NOT NULL DEFAULT '',
+    policy_rev INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS storage_reservation (
+    reservation_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    generation INTEGER NOT NULL DEFAULT 1,
+    volume_uuid TEXT NOT NULL,
+    mount_path TEXT NOT NULL DEFAULT '',
+    requested_bytes INTEGER NOT NULL,
+    margin_bytes INTEGER NOT NULL DEFAULT 0,
+    committed_bytes INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'RESERVED',
+    expires_at REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cache_lease (
+    lease_id TEXT PRIMARY KEY,
+    cache_key TEXT NOT NULL,
+    cache_path TEXT NOT NULL,
+    volume_uuid TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1,
+    lockfile_sha TEXT NOT NULL DEFAULT '',
+    abi_key TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'ACTIVE',
+    expires_at REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pressure_sample (
+    sample_id TEXT PRIMARY KEY,
+    volume_uuid TEXT NOT NULL,
+    volume_key TEXT NOT NULL DEFAULT '',
+    ts REAL NOT NULL,
+    available_bytes INTEGER NOT NULL,
+    total_bytes INTEGER NOT NULL,
+    attributed_growth INTEGER NOT NULL DEFAULT 0,
+    reserved_future_bytes INTEGER NOT NULL DEFAULT 0,
+    quality TEXT NOT NULL DEFAULT 'measured'
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_lifecycle_state ON task_lifecycle(terminal_state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_wt_binding_task_state ON worktree_binding(task_id, state);
+CREATE INDEX IF NOT EXISTS idx_wt_binding_state ON worktree_binding(state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_res_vol_state ON storage_reservation(volume_uuid, state);
+CREATE INDEX IF NOT EXISTS idx_res_task_state ON storage_reservation(task_id, state);
+CREATE INDEX IF NOT EXISTS idx_cache_lease_path_state ON cache_lease(cache_path, state);
+CREATE INDEX IF NOT EXISTS idx_pressure_sample_vol_ts ON pressure_sample(volume_uuid, ts DESC);
+"""
+
 DEFAULT_CATEGORY_POLICIES: dict[str, dict] = {
     "managed_scratch": {
         "mode": "auto_eligible",
         "min_stale_hours": 0.0,
         "require_recovery_copy": 0,
         "max_batch_bytes": 10 * 1024 * 1024 * 1024,
+        "collection_mode": "permanent_delete",
+        "policy_rev": 1,
     },
     "merged_clean_worktrees": {
         "mode": "review_only",
         "min_stale_hours": 12.0,
         "require_recovery_copy": 0,
         "max_batch_bytes": 64 * 1024 * 1024 * 1024,
+        "collection_mode": "disabled",
+        "policy_rev": 1,
     },
     "redundant_repos": {
         "mode": "review_only",
         "min_stale_hours": 72.0,
         "require_recovery_copy": 0,
         "max_batch_bytes": 32 * 1024 * 1024 * 1024,
+        "collection_mode": "permanent_delete",
+        "policy_rev": 1,
     },
     "build_caches": {
         "mode": "review_only",
         "min_stale_hours": 72.0,
         "require_recovery_copy": 0,
         "max_batch_bytes": 32 * 1024 * 1024 * 1024,
+        "collection_mode": "disabled",
+        "policy_rev": 1,
     },
     "docker_build_cache": {
         "mode": "review_only",
         "min_stale_hours": 24.0,
         "require_recovery_copy": 0,
         "max_batch_bytes": 32 * 1024 * 1024 * 1024,
+        "collection_mode": "disabled",
+        "policy_rev": 1,
     },
     "colima_profiles": {
         "mode": "review_only",
         "min_stale_hours": 168.0,
         "require_recovery_copy": 0,
         "max_batch_bytes": 64 * 1024 * 1024 * 1024,
+        "collection_mode": "permanent_delete",
+        "policy_rev": 1,
     },
     "verified_archives": {
         "mode": "review_only",
         "min_stale_hours": 72.0,
         "require_recovery_copy": 1,
         "max_batch_bytes": 16 * 1024 * 1024 * 1024,
+        "collection_mode": "recovery_copy_then_delete",
+        "policy_rev": 1,
     },
     "verified_duplicates": {
         "mode": "review_only",
         "min_stale_hours": 24.0,
         "require_recovery_copy": 1,
         "max_batch_bytes": 16 * 1024 * 1024 * 1024,
+        "collection_mode": "recovery_copy_then_delete",
+        "policy_rev": 1,
     },
     "superseded_drafts": {
         "mode": "review_only",
         "min_stale_hours": 48.0,
         "require_recovery_copy": 1,
         "max_batch_bytes": 4 * 1024 * 1024 * 1024,
+        "collection_mode": "recovery_copy_then_delete",
+        "policy_rev": 1,
     },
     "historical_agent_artifacts": {
         "mode": "review_only",
         "min_stale_hours": 72.0,
         "require_recovery_copy": 1,
         "max_batch_bytes": 16 * 1024 * 1024 * 1024,
+        "collection_mode": "recovery_copy_then_delete",
+        "policy_rev": 1,
     },
     "agent_session_history": {
         "mode": "protected_archive_only",
         "min_stale_hours": 720.0,
         "require_recovery_copy": 1,
         "max_batch_bytes": 0,
+        "collection_mode": "recovery_copy_then_delete",
+        "policy_rev": 1,
     },
 }
 
@@ -360,6 +473,39 @@ def _json_dumps(obj: object) -> str:
 _SCHEMA_V2_STATEMENTS: tuple[str, ...] = tuple(
     stmt.strip() for stmt in SCHEMA_V2_SQL.split(";") if stmt.strip()
 )
+_SCHEMA_V21_STATEMENTS: tuple[str, ...] = tuple(
+    stmt.strip() for stmt in SCHEMA_V21_SQL.split(";") if stmt.strip()
+)
+_VOL_UUID_CACHE: dict[int, str] = {}
+
+
+def get_volume_uuid(path: str, *, refresh: bool = False) -> str:
+    """Resolve persistent OS volume UUID without following leaf symlinks."""
+    norm = os.path.normpath(os.path.abspath(path))
+    st = os.lstat(norm)
+    dev = int(st.st_dev)
+    if not refresh and dev in _VOL_UUID_CACHE:
+        return _VOL_UUID_CACHE[dev]
+    if sys.platform == "darwin" and os.path.exists("/usr/sbin/diskutil"):
+        try:
+            r = subprocess.run(
+                ["/usr/sbin/diskutil", "info", "-plist", norm],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=2.0,
+                check=False,
+            )
+            if r.returncode == 0 and r.stdout:
+                info = plistlib.loads(r.stdout)
+                uid_val = str(info.get("VolumeUUID") or info.get("DiskUUID") or "").strip()
+                if uid_val:
+                    _VOL_UUID_CACHE[dev] = uid_val
+                    return uid_val
+        except Exception:
+            pass
+    val = f"dev:{dev}"
+    _VOL_UUID_CACHE[dev] = val
+    return val
 
 
 def canonical_path_key(path: str) -> str:
@@ -421,20 +567,71 @@ def path_matches_prefix(path: str, prefix: str) -> bool:
     return False
 
 
-def ensure_v2_schema(conn: sqlite3.Connection) -> None:
-    """Idempotently install additive JUALM 2.0 tables inside the active SQLite transaction.
+def ensure_v2_schema(conn: sqlite3.Connection, *, db_path: str | None = None) -> None:
+    """Idempotently install additive JUALM 2.0/2.1 tables inside the active SQLite transaction.
 
     Uses ``conn.execute()`` statement-by-statement instead of ``conn.executescript()``
     so active ``BEGIN IMMEDIATE`` transactions are NEVER implicitly committed.
+    Before upgrading an existing pre-v2.1 database with rows, validates
+    ``PRAGMA integrity_check`` and writes an atomic 0600 backup copy once.
     """
+    existing_tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if db_path and "artifacts" in existing_tables and "task_lifecycle" not in existing_tables:
+        try:
+            dst_st = os.lstat(db_path)
+            if stat.S_ISREG(dst_st.st_mode) and not stat.S_ISLNK(dst_st.st_mode) and dst_st.st_size > 0:
+                chk = conn.execute("PRAGMA integrity_check").fetchone()
+                if not chk or str(chk[0]).lower() != "ok":
+                    raise jualm.JualmError("sqlite_pre_migration_integrity_check_failed")
+                bak_path = db_path + ".pre-v21.bak"
+                if not os.path.lexists(bak_path):
+                    stage_bak = f"{bak_path}.tmp-{os.getpid()}"
+                    uri_src = "file:" + urllib.parse.quote(db_path, safe="/") + "?mode=ro"
+                    try:
+                        ro_conn = sqlite3.connect(uri_src, uri=True, timeout=5.0)
+                        bconn = sqlite3.connect(stage_bak, timeout=5.0)
+                        try:
+                            ro_conn.backup(bconn)
+                        finally:
+                            bconn.close()
+                            ro_conn.close()
+                        os.chmod(stage_bak, 0o600)
+                        os.replace(stage_bak, bak_path)
+                    except Exception:
+                        try:
+                            if os.path.lexists(stage_bak):
+                                os.unlink(stage_bak)
+                        except OSError:
+                            pass
+                        raise
+        except jualm.JualmError:
+            raise
+        except OSError:
+            pass
+
     for stmt in _SCHEMA_V2_STATEMENTS:
         conn.execute(stmt)
+    for stmt in _SCHEMA_V21_STATEMENTS:
+        conn.execute(stmt)
+
+    cp_cols = {r[1] for r in conn.execute("PRAGMA table_info(category_policies)").fetchall()}
+    if "collection_mode" not in cp_cols:
+        conn.execute("ALTER TABLE category_policies ADD COLUMN collection_mode TEXT NOT NULL DEFAULT 'permanent_delete'")
+        conn.execute(
+            "UPDATE category_policies SET collection_mode='disabled' "
+            "WHERE category IN ('merged_clean_worktrees','build_caches','docker_build_cache')"
+        )
+    if "policy_rev" not in cp_cols:
+        conn.execute("ALTER TABLE category_policies ADD COLUMN policy_rev INTEGER NOT NULL DEFAULT 1")
+
     now = _utc_now()
     for cat, cfg in DEFAULT_CATEGORY_POLICIES.items():
         conn.execute(
             "INSERT OR IGNORE INTO category_policies"
-            "(category, mode, allowed_roots_json, min_stale_hours, require_recovery_copy, max_batch_bytes, updated_at) "
-            "VALUES(?,?,?,?,?,?,?)",
+            "(category, mode, allowed_roots_json, min_stale_hours, require_recovery_copy, max_batch_bytes, collection_mode, policy_rev, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
             (
                 cat,
                 cfg["mode"],
@@ -442,9 +639,18 @@ def ensure_v2_schema(conn: sqlite3.Connection) -> None:
                 float(cfg["min_stale_hours"]),
                 int(cfg["require_recovery_copy"]),
                 int(cfg["max_batch_bytes"]),
+                cfg.get("collection_mode", "permanent_delete"),
+                int(cfg.get("policy_rev", 1)),
                 now,
             ),
         )
+        # Ensure existing archival defaults preserve recovery copy collection mode unless owner customized
+        if cfg.get("collection_mode") == "recovery_copy_then_delete" and cfg.get("require_recovery_copy"):
+            conn.execute(
+                "UPDATE category_policies SET collection_mode='recovery_copy_then_delete' "
+                "WHERE category=? AND require_recovery_copy=1 AND collection_mode='permanent_delete' AND mode='review_only'",
+                (cat,),
+            )
 
 
 def is_cloud_only_or_synced(path: str, st: os.stat_result | None = None) -> tuple[bool, str]:
@@ -602,7 +808,7 @@ class DiscoveryEngine:
     def __init__(self, broker: jualm.JualmBroker):
         self.broker = broker
         with self.broker._tx() as conn:
-            ensure_v2_schema(conn)
+            ensure_v2_schema(conn, db_path=self.broker.db_path)
 
     def register_root(
         self,

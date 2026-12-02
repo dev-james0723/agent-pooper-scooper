@@ -811,17 +811,26 @@ class LegacyEnrollmentBroker:
 
     def _get_category_policy(self, conn: sqlite3.Connection, category: str) -> dict:
         row = conn.execute("SELECT * FROM category_policies WHERE category=?", (category,)).fetchone()
+        default_cm = (
+            "permanent_delete"
+            if category in ("managed_scratch", "merged_clean_worktrees", "redundant_repos", "build_caches", "docker_build_cache", "colima_profiles")
+            else "recovery_copy_then_delete"
+        )
         if row is None:
             return {
                 "category": category,
                 "mode": "review_only",
                 "allowed_roots": [],
                 "min_stale_hours": 72.0,
-                "require_recovery_copy": 1,
+                "require_recovery_copy": 1 if default_cm == "recovery_copy_then_delete" else 0,
                 "max_batch_bytes": 0,
+                "collection_mode": default_cm,
+                "policy_rev": 1,
             }
         d = dict(row)
         d["allowed_roots"] = json.loads(d.pop("allowed_roots_json", "[]") or "[]")
+        d["collection_mode"] = d.get("collection_mode") or default_cm
+        d["policy_rev"] = int(d.get("policy_rev") or 1)
         return d
 
     def _write_all(self, fd: int, data: bytes) -> None:
@@ -1123,13 +1132,15 @@ class LegacyEnrollmentBroker:
         *,
         recovery_dir: str | None = None,
         dry_run: bool = False,
+        expected_policy_rev: int | None = None,
+        min_recovery_headroom_bytes: int = 16 * 1024 * 1024,
     ) -> dict:
-        """Steps 8–10: Revalidate identity under O_NOFOLLOW, optional off-volume recovery copy,
-        fenced unlink, and durable audit receipt."""
+        """Steps 8–10: Revalidate identity under O_NOFOLLOW, optional verified recovery copy
+        BEFORE permanent source deletion, pre-unlink pause/L1 check, fenced unlink, and receipt."""
         with self.broker._tx() as conn:
             jualm_discovery.ensure_v2_schema(conn)
             if self.broker._get_policy(conn, "global_pause").get("paused", False):
-                return {"enrollment_id": enrollment_id, "status": "SKIPPED_GLOBAL_PAUSED", "removed_bytes": 0}
+                return {"enrollment_id": enrollment_id, "status": "SKIPPED_GLOBAL_PAUSED", "action_mode": "NONE", "actual_outcome": "RETAINED", "removed_bytes": 0}
             rec = conn.execute("SELECT * FROM enrollment_records WHERE enrollment_id=?", (enrollment_id,)).fetchone()
             if rec is None:
                 raise jualm.JualmError("unknown_enrollment", enrollment_id)
@@ -1137,23 +1148,33 @@ class LegacyEnrollmentBroker:
             pol = self._get_category_policy(conn, rec["category"])
             exclusions = [r["path"] for r in conn.execute("SELECT path FROM protected_exclusions").fetchall()]
             expected_id = json.loads(rec["identity_json"] or "{}")
+            pol_rev = int(pol.get("policy_rev", 1))
+            if expected_policy_rev is not None and pol_rev != int(expected_policy_rev):
+                return {"enrollment_id": enrollment_id, "status": "KEEP_POLICY_REVISION_MISMATCH", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
             if self._is_volume_paused(conn, expected_id.get("dev")):
-                return {"enrollment_id": enrollment_id, "status": "SKIPPED_VOLUME_PAUSED", "removed_bytes": 0}
+                return {"enrollment_id": enrollment_id, "status": "SKIPPED_VOLUME_PAUSED", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
             if self._has_active_l1_claim_or_pin(conn, rec["target_path"]):
-                return {"enrollment_id": enrollment_id, "status": "KEEP_ACTIVE_L1_CLAIM_OR_PIN", "removed_bytes": 0}
+                return {"enrollment_id": enrollment_id, "status": "KEEP_ACTIVE_L1_CLAIM_OR_PIN", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
             in_managed_root = self._is_in_active_managed_root(conn, rec["target_path"])
 
         if rec["state"] != "VERIFIED_ELIGIBLE" or rec["decision_class"] not in (CLASS_A, CLASS_B):
-            return {"enrollment_id": enrollment_id, "status": "KEEP_NOT_ELIGIBLE", "reason": rec["keep_reason"] or rec["state"], "removed_bytes": 0}
+            return {"enrollment_id": enrollment_id, "status": "KEEP_NOT_ELIGIBLE", "reason": rec["keep_reason"] or rec["state"], "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
         if pol.get("mode") != "auto_eligible":
-            return {"enrollment_id": enrollment_id, "status": "KEEP_POLICY_REVOKED", "removed_bytes": 0}
+            return {"enrollment_id": enrollment_id, "status": "KEEP_POLICY_REVOKED", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
+        collection_mode = str(pol.get("collection_mode") or ("recovery_copy_then_delete" if pol.get("require_recovery_copy") else "permanent_delete"))
+        if collection_mode == "disabled":
+            return {"enrollment_id": enrollment_id, "status": "KEEP_COLLECTION_MODE_DISABLED", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
+        if collection_mode in ("quarantine_only", "quarantine_exception"):
+            return {"enrollment_id": enrollment_id, "status": "KEEP_QUARANTINE_NOT_PERMANENT_DELETE", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
+        if collection_mode not in ("permanent_delete", "recovery_copy_then_delete"):
+            return {"enrollment_id": enrollment_id, "status": f"KEEP_COLLECTION_MODE_{collection_mode.upper()}", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
 
         target_path = rec["target_path"]
         allowed_roots = pol.get("allowed_roots") or []
         if rec["category"] == "managed_scratch" and not in_managed_root:
-            return {"enrollment_id": enrollment_id, "status": "KEEP_OUTSIDE_MANAGED_ROOT", "removed_bytes": 0}
+            return {"enrollment_id": enrollment_id, "status": "KEEP_OUTSIDE_MANAGED_ROOT", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
         if allowed_roots and not any(jualm_discovery.path_matches_prefix(target_path, ar) for ar in allowed_roots):
-            return {"enrollment_id": enrollment_id, "status": "KEEP_OUTSIDE_ALLOWED_ROOTS", "removed_bytes": 0}
+            return {"enrollment_id": enrollment_id, "status": "KEEP_OUTSIDE_ALLOWED_ROOTS", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
 
         denied, deny_reason = hard_deny_check(target_path, protected_exclusions=exclusions)
         if denied:
@@ -1162,12 +1183,15 @@ class LegacyEnrollmentBroker:
                     "UPDATE enrollment_records SET state='PROTECTED', keep_reason=?, updated_at=? WHERE enrollment_id=?",
                     (deny_reason, _utc_now(), enrollment_id),
                 )
-            return {"enrollment_id": enrollment_id, "status": "KEEP_HARD_DENY", "reason": deny_reason, "removed_bytes": 0}
+            return {"enrollment_id": enrollment_id, "status": "KEEP_HARD_DENY", "reason": deny_reason, "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
 
         if dry_run:
             return {
                 "enrollment_id": enrollment_id,
                 "status": "DRY_RUN_ELIGIBLE",
+                "action_mode": "NONE",
+                "actual_outcome": "CANDIDATE_ONLY",
+                "policy_rev": pol_rev,
                 "target_path": target_path,
                 "logical_bytes": int(rec["logical_bytes"]),
                 "allocated_bytes": int(rec["allocated_bytes"]),
@@ -1179,9 +1203,9 @@ class LegacyEnrollmentBroker:
             try:
                 rc_sha, _ = compute_full_sha256(rec["retained_copy_path"])
                 if rec["retained_copy_sha256"] and rc_sha != rec["retained_copy_sha256"]:
-                    return {"enrollment_id": enrollment_id, "status": "KEEP_RETAINED_COPY_CHANGED", "removed_bytes": 0}
+                    return {"enrollment_id": enrollment_id, "status": "KEEP_RETAINED_COPY_CHANGED", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
             except (OSError, jualm.JualmError):
-                return {"enrollment_id": enrollment_id, "status": "KEEP_RETAINED_COPY_MISSING", "removed_bytes": 0}
+                return {"enrollment_id": enrollment_id, "status": "KEEP_RETAINED_COPY_MISSING", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
 
         # Step 8: Open parent dir and target with O_NOFOLLOW (stat before open to avoid cloud hydration!)
         parent_fd, leaf = disk._open_parent(target_path)
@@ -1189,10 +1213,10 @@ class LegacyEnrollmentBroker:
             try:
                 pre_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
                 if not stat.S_ISREG(pre_st.st_mode) or pre_st.st_uid != os.getuid() or (getattr(pre_st, "st_flags", 0) & jualm_discovery.SF_DATALESS):
-                    return {"enrollment_id": enrollment_id, "status": "KEEP_NOFOLLOW_OPEN_FAILED", "removed_bytes": 0}
+                    return {"enrollment_id": enrollment_id, "status": "KEEP_NOFOLLOW_OPEN_FAILED", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
                 ffd = os.open(leaf, jualm._FILE_FLAGS, dir_fd=parent_fd)
             except OSError:
-                return {"enrollment_id": enrollment_id, "status": "KEEP_NOFOLLOW_OPEN_FAILED", "removed_bytes": 0}
+                return {"enrollment_id": enrollment_id, "status": "KEEP_NOFOLLOW_OPEN_FAILED", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
             try:
                 fst = os.fstat(ffd)
                 nst = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
@@ -1209,11 +1233,11 @@ class LegacyEnrollmentBroker:
                             "UPDATE enrollment_records SET state='FAILED_KEEP', keep_reason='identity_changed_pre_unlink', updated_at=? WHERE enrollment_id=?",
                             (_utc_now(), enrollment_id),
                         )
-                    return {"enrollment_id": enrollment_id, "status": "KEEP_IDENTITY_CHANGED", "removed_bytes": 0}
+                    return {"enrollment_id": enrollment_id, "status": "KEEP_IDENTITY_CHANGED", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
                 try:
                     fcntl.flock(ffd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    return {"enrollment_id": enrollment_id, "status": "KEEP_CONCURRENT_WRITER_OR_LOCK", "removed_bytes": 0}
+                    return {"enrollment_id": enrollment_id, "status": "KEEP_CONCURRENT_WRITER_OR_LOCK", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
                 try:
                     digest, _ = jualm._sha256_fd(ffd, max_bytes=2 * 1024 * 1024 * 1024)
                     if digest != expected_id.get("sha256"):
@@ -1222,7 +1246,7 @@ class LegacyEnrollmentBroker:
                                 "UPDATE enrollment_records SET state='FAILED_KEEP', keep_reason='sha256_changed_pre_unlink', updated_at=? WHERE enrollment_id=?",
                                 (_utc_now(), enrollment_id),
                             )
-                        return {"enrollment_id": enrollment_id, "status": "KEEP_DIGEST_CHANGED", "removed_bytes": 0}
+                        return {"enrollment_id": enrollment_id, "status": "KEEP_DIGEST_CHANGED", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
 
                     # Durable COLLECTING intent BEFORE creating recovery copy or unlinking (CAS fence!)
                     with self.broker._tx() as conn:
@@ -1232,11 +1256,13 @@ class LegacyEnrollmentBroker:
                             (_utc_now(), enrollment_id, rec["version"]),
                         )
                         if cas.rowcount != 1:
-                            return {"enrollment_id": enrollment_id, "status": "KEEP_CAS_CONFLICT", "removed_bytes": 0}
+                            return {"enrollment_id": enrollment_id, "status": "KEEP_CAS_CONFLICT", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
 
-                    # Optional verified recovery copy BEFORE unlink (AT32) — anchored O_NOFOLLOW + full-write loop!
+                    # Mandatory verified recovery copy BEFORE permanent source deletion when required (AT32 / PSI-T24)
                     recovery_id = ""
-                    if pol.get("require_recovery_copy") or recovery_dir:
+                    staged_bpath = ""
+                    need_recovery = bool(pol.get("require_recovery_copy")) or bool(recovery_dir) or collection_mode == "recovery_copy_then_delete"
+                    if need_recovery:
                         rec_base = os.path.normpath(os.path.abspath(recovery_dir or os.path.join(self.broker.state_dir, "recovery")))
                         os.makedirs(rec_base, mode=0o700, exist_ok=True)
                         rec_pfd, rec_leaf = disk._open_parent(rec_base)
@@ -1249,6 +1275,14 @@ class LegacyEnrollmentBroker:
                             if not stat.S_ISDIR(rst.st_mode) or rst.st_uid != os.getuid():
                                 raise jualm.JualmError("recovery_dir_unowned")
                             os.fchmod(rec_fd, 0o700)
+                            # Check destination headroom BEFORE writing backup blob (PSI-T24)
+                            try:
+                                vfs_rec = os.statvfs(rec_fd)
+                                avail_rec = int(vfs_rec.f_bavail * vfs_rec.f_frsize)
+                            except OSError as exc:
+                                raise jualm.JualmError("recovery_statvfs_failed", str(exc)) from None
+                            if avail_rec < int(fst.st_size) + max(0, int(min_recovery_headroom_bytes)):
+                                raise jualm.JualmError("insufficient_recovery_headroom")
                             recovery_id = "rec_" + uuid.uuid4().hex[:16]
                             bleaf = f"{recovery_id}_{os.path.basename(target_path)}"
                             bpath = os.path.join(rec_base, bleaf)
@@ -1282,20 +1316,55 @@ class LegacyEnrollmentBroker:
                             finally:
                                 os.close(bfd)
                             executor_platform.sync_directory(rec_fd)
+                            staged_bpath = bpath
                         except (OSError, jualm.JualmError) as exc:
+                            is_insuff = "insufficient_recovery_headroom" in str(exc)
                             with self.broker._tx() as conn:
                                 conn.execute(
-                                    "UPDATE enrollment_records SET state='FAILED_KEEP', keep_reason=?, version=version+1, updated_at=? WHERE enrollment_id=?",
-                                    (f"recovery_copy_failed:{exc}", _utc_now(), enrollment_id),
+                                    "UPDATE enrollment_records SET state=?, keep_reason=?, version=version+1, updated_at=? WHERE enrollment_id=?",
+                                    (
+                                        "VERIFIED_ELIGIBLE" if is_insuff else "FAILED_KEEP",
+                                        "" if is_insuff else f"recovery_copy_failed:{exc}",
+                                        _utc_now(),
+                                        enrollment_id,
+                                    ),
                                 )
-                            return {"enrollment_id": enrollment_id, "status": "KEEP_RECOVERY_COPY_FAILED", "reason": str(exc), "removed_bytes": 0}
+                            st_name = "KEEP_RECOVERY_COPY_INSUFFICIENT_SPACE" if is_insuff else "KEEP_RECOVERY_COPY_FAILED"
+                            return {"enrollment_id": enrollment_id, "status": st_name, "reason": str(exc), "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
                         finally:
                             os.close(rec_fd)
                         with self.broker._tx() as conn:
                             conn.execute(
                                 "INSERT INTO recovery_records VALUES(?,?,?,?,?,?, 'stored', ?, NULL)",
-                                (recovery_id, enrollment_id, target_path, bpath, digest, int(fst.st_size), _utc_now()),
+                                (recovery_id, enrollment_id, target_path, staged_bpath, digest, int(fst.st_size), _utc_now()),
                             )
+
+                    # Re-check global_pause, volume pause, category revocation, and L1 claims immediately BEFORE unlink!
+                    with self.broker._tx() as conn:
+                        mid_gpause = bool(self.broker._get_policy(conn, "global_pause").get("paused", False))
+                        mid_vpause = self._is_volume_paused(conn, int(fst.st_dev))
+                        mid_l1 = self._has_active_l1_claim_or_pin(conn, target_path)
+                        mid_pol = self._get_category_policy(conn, rec["category"])
+                        mid_revoked = mid_pol.get("mode") != "auto_eligible" or (expected_policy_rev is not None and int(mid_pol.get("policy_rev", 1)) != int(expected_policy_rev))
+                        if mid_gpause or mid_vpause or mid_l1 or mid_revoked:
+                            is_transient_pause = bool(mid_gpause or mid_vpause) and not (mid_l1 or mid_revoked)
+                            reason_mid = (
+                                "paused_global_pre_unlink" if mid_gpause
+                                else "paused_volume_pre_unlink" if mid_vpause
+                                else "active_l1_claim_pre_unlink" if mid_l1
+                                else "policy_revoked_pre_unlink"
+                            )
+                            conn.execute(
+                                "UPDATE enrollment_records SET state=?, keep_reason=?, version=version+1, updated_at=? WHERE enrollment_id=?",
+                                ("VERIFIED_ELIGIBLE" if is_transient_pause else "FAILED_KEEP", "" if is_transient_pause else reason_mid, _utc_now(), enrollment_id),
+                            )
+                            if recovery_id and staged_bpath:
+                                try:
+                                    os.unlink(staged_bpath)
+                                except OSError:
+                                    pass
+                                conn.execute("UPDATE recovery_records SET state='aborted_pre_unlink' WHERE recovery_id=?", (recovery_id,))
+                            return {"enrollment_id": enrollment_id, "status": "SKIPPED_PAUSED_PRE_UNLINK", "reason": reason_mid, "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
 
                     # Re-stat leaf immediately before unlink to close TOCTOU window during hash/copy/lock!
                     post_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
@@ -1305,9 +1374,15 @@ class LegacyEnrollmentBroker:
                                 "UPDATE enrollment_records SET state='FAILED_KEEP', keep_reason='toctou_replaced_pre_unlink', version=version+1, updated_at=? WHERE enrollment_id=?",
                                 (_utc_now(), enrollment_id),
                             )
-                        return {"enrollment_id": enrollment_id, "status": "KEEP_TOCTOU_REPLACED", "removed_bytes": 0}
+                        return {"enrollment_id": enrollment_id, "status": "KEEP_TOCTOU_REPLACED", "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
 
-                    # Step 9: Deterministic descriptor-relative unlink
+                    try:
+                        vfs_before = os.statvfs(parent_fd)
+                        free_before = int(vfs_before.f_bavail * vfs_before.f_frsize)
+                    except OSError:
+                        free_before = None
+
+                    # Step 9: Deterministic descriptor-relative permanent unlink (NO Trash move!)
                     try:
                         os.unlink(leaf, dir_fd=parent_fd)
                     except OSError as exc:
@@ -1316,22 +1391,81 @@ class LegacyEnrollmentBroker:
                                 "UPDATE enrollment_records SET state='FAILED_KEEP', keep_reason=?, version=version+1, updated_at=? WHERE enrollment_id=?",
                                 (f"unlink_failed:{exc}", _utc_now(), enrollment_id),
                             )
-                        return {"enrollment_id": enrollment_id, "status": "KEEP_UNLINK_FAILED", "reason": str(exc), "removed_bytes": 0}
+                        return {"enrollment_id": enrollment_id, "status": "KEEP_UNLINK_FAILED", "reason": str(exc), "action_mode": "NONE", "actual_outcome": "RETAINED", "policy_rev": pol_rev, "removed_bytes": 0}
                     executor_platform.sync_directory(parent_fd)
+                    # Verify source absence under same operation
+                    still_there = False
+                    try:
+                        os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                        still_there = True
+                    except FileNotFoundError:
+                        still_there = False
+                    if still_there:
+                        with self.broker._tx() as conn:
+                            conn.execute(
+                                "UPDATE enrollment_records SET state='FAILED_KEEP', keep_reason='post_unlink_still_present', version=version+1, updated_at=? WHERE enrollment_id=?",
+                                (_utc_now(), enrollment_id),
+                            )
+                        return {"enrollment_id": enrollment_id, "status": "KEEP_POST_UNLINK_PRESENT", "action_mode": "NONE", "actual_outcome": "UNKNOWN_EFFECT", "policy_rev": pol_rev, "removed_bytes": 0}
+
+                    try:
+                        vfs_after = os.statvfs(parent_fd)
+                        free_after = int(vfs_after.f_bavail * vfs_after.f_frsize)
+                    except OSError:
+                        free_after = None
+
                     alloc_removed = int(getattr(fst, "st_blocks", 0) * 512)
                     logical_removed = int(fst.st_size)
+                    free_delta = (free_after - free_before) if (free_before is not None and free_after is not None) else None
+                    causal_reclaim = free_delta if (free_delta is not None and free_delta > 0) else None
+                    op_id = "op_enr_" + uuid.uuid4().hex[:16]
+                    rcpt_id = "rcpt_enr_" + uuid.uuid4().hex[:16]
+                    id_proof = hashlib.sha256(f"{fst.st_dev}:{fst.st_ino}:{fst.st_size}:{digest}:{pol_rev}".encode("utf-8")).hexdigest()
+                    act_mode = "RECOVERY_COPY_THEN_DELETE" if recovery_id else "PERMANENT_DELETE"
+                    act_outcome = "RECOVERY_COPY_THEN_DELETED" if recovery_id else "PERMANENTLY_DELETED"
+                    now_done = _utc_now()
+                    rcpt_body = {
+                        "schema": "jualm.cleanup-receipt.v1",
+                        "schema_version": 1,
+                        "receipt_id": rcpt_id,
+                        "operation_id": op_id,
+                        "enrollment_id": enrollment_id,
+                        "category": rec["category"],
+                        "action_mode": act_mode,
+                        "actual_outcome": act_outcome,
+                        "policy_rev": pol_rev,
+                        "identity_proof_digest": id_proof,
+                        "trash_moved": False,
+                        "recovery_id": recovery_id,
+                        "verified_removed": {"count": 1, "logical_bytes": logical_removed, "allocated_bytes": alloc_removed},
+                        "capacity": {"free_before_bytes": free_before, "free_after_bytes": free_after, "free_delta_bytes": free_delta, "causal_reclaim_bytes": causal_reclaim},
+                        "timestamp": now_done,
+                    }
                     with self.broker._tx() as conn:
                         conn.execute(
                             "UPDATE enrollment_records SET state='COLLECTED', keep_reason='', version=version+1, updated_at=? WHERE enrollment_id=?",
-                            (_utc_now(), enrollment_id),
+                            (now_done, enrollment_id),
                         )
-                        conn.execute("UPDATE discovery_files SET missing=1, updated_at=? WHERE path=?", (_utc_now(), target_path))
+                        conn.execute("UPDATE discovery_files SET missing=1, updated_at=? WHERE path=?", (now_done, target_path))
+                        conn.execute(
+                            "INSERT INTO receipts VALUES(?,?,?,?,?,?,?,?,?)",
+                            (rcpt_id, op_id, enrollment_id, "historical-enrollment", "legacy-enrollment-broker", "aps", "enrollment_collect", _json_dumps(rcpt_body), now_done),
+                        )
                     return {
                         "enrollment_id": enrollment_id,
+                        "operation_id": op_id,
+                        "receipt_id": rcpt_id,
                         "status": "COLLECTED",
+                        "action_mode": act_mode,
+                        "actual_outcome": act_outcome,
+                        "policy_rev": pol_rev,
+                        "identity_proof_digest": id_proof,
+                        "trash_moved": False,
                         "target_path": target_path,
                         "logical_bytes_removed": logical_removed,
                         "allocated_bytes_removed": alloc_removed,
+                        "free_delta_bytes": free_delta,
+                        "causal_reclaim_bytes": causal_reclaim,
                         "recovery_id": recovery_id,
                     }
                 finally:

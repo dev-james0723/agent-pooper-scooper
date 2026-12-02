@@ -684,7 +684,7 @@ class JualmBroker:
         with broker._tx() as conn:
             conn.executescript(SCHEMA_SQL)
             from . import jualm_discovery
-            jualm_discovery.ensure_v2_schema(conn)
+            jualm_discovery.ensure_v2_schema(conn, db_path=broker.db_path)
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
             if "scan_truncated" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN scan_truncated INTEGER NOT NULL DEFAULT 0")
@@ -745,12 +745,12 @@ class JualmBroker:
                 conn.execute(stmt)
         if (
             conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_roots'"
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_lifecycle'"
             ).fetchone()
             is None
         ):
             from . import jualm_discovery
-            jualm_discovery.ensure_v2_schema(conn)
+            jualm_discovery.ensure_v2_schema(conn, db_path=self.db_path)
         self._indexes_ensured = True
 
     def close(self) -> None:
@@ -1241,10 +1241,20 @@ class JualmBroker:
             finally:
                 os.close(rfd)
             now = _utc_now()
+            now_ts = time.time()
+            self._ensure_indexes(conn)
             conn.execute(
                 "INSERT INTO sessions(session_id,task_id,run_id,producer_id,provider,root_id,scratch_dir,"
                 "budget_bytes,generation,scan_truncated,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,1,0,'active',?,?)",
                 (session_id, task_id, run_id, producer_id, provider, chosen["root_id"], scratch_dir, effective_budget, now, now),
+            )
+            conn.execute(
+                "INSERT INTO task_lifecycle(task_id,provider,generation,terminal_state,resume_checkpoint_ref,"
+                "last_event_seq,heartbeat_at,evidence_digest,policy_rev,updated_at) "
+                "VALUES(?,?,1,'ACTIVE','',0,?,'',1,?) "
+                "ON CONFLICT(task_id) DO UPDATE SET provider=excluded.provider, heartbeat_at=excluded.heartbeat_at, "
+                "terminal_state='ACTIVE', updated_at=excluded.updated_at",
+                (task_id, provider, now_ts, now),
             )
             return {
                 "session_id": session_id,
@@ -1325,6 +1335,172 @@ class JualmBroker:
                 rel = norm[len(rpath) + 1 :]
                 return root, rel
         raise JualmError("path_outside_managed_roots")
+
+    def _sync_task_lifecycle_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        task_id: str,
+        provider: str,
+        generation: int,
+        terminal_state: str | None = None,
+        resume_checkpoint_ref: str | None = None,
+        sequence: int | None = None,
+        heartbeat_at: float | None = None,
+        evidence_digest: str | None = None,
+        policy_rev: int = 1,
+        now_iso: str,
+    ) -> None:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_lifecycle'").fetchone() is None:
+            return
+        row = conn.execute("SELECT * FROM task_lifecycle WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO task_lifecycle(task_id,provider,generation,terminal_state,resume_checkpoint_ref,"
+                "last_event_seq,heartbeat_at,evidence_digest,policy_rev,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    task_id,
+                    provider,
+                    int(generation),
+                    terminal_state or "ACTIVE",
+                    resume_checkpoint_ref or "",
+                    int(sequence) if sequence is not None else 0,
+                    float(heartbeat_at if heartbeat_at is not None else time.time()),
+                    evidence_digest or "",
+                    int(policy_rev),
+                    now_iso,
+                ),
+            )
+            return
+        eff_state = terminal_state if terminal_state is not None else row["terminal_state"]
+        eff_ref = resume_checkpoint_ref if resume_checkpoint_ref is not None else row["resume_checkpoint_ref"]
+        eff_seq = max(int(row["last_event_seq"]), int(sequence)) if sequence is not None else int(row["last_event_seq"])
+        eff_hb = float(heartbeat_at) if heartbeat_at is not None else float(row["heartbeat_at"])
+        eff_ev = evidence_digest if evidence_digest is not None else row["evidence_digest"]
+        conn.execute(
+            "UPDATE task_lifecycle SET generation=?, terminal_state=?, resume_checkpoint_ref=?, "
+            "last_event_seq=?, heartbeat_at=?, evidence_digest=?, policy_rev=?, updated_at=? WHERE task_id=?",
+            (max(int(row["generation"]), int(generation)), eff_state, eff_ref, eff_seq, eff_hb, eff_ev, int(policy_rev), now_iso, task_id),
+        )
+
+    def publish_task_lifecycle_event(
+        self,
+        *,
+        task_id: str,
+        provider: str,
+        event_kind: str,
+        generation: int = 1,
+        event_seq: int | None = None,
+        resume_checkpoint_ref: str = "",
+        evidence_digest: str = "",
+        policy_rev: int = 1,
+    ) -> dict:
+        """Record generation-fenced PSI-11 task lifecycle state transition."""
+        _check_id(task_id, "task_id")
+        if provider not in PROVIDERS:
+            raise JualmError("unsupported_provider", provider)
+        state_map = {
+            "heartbeat": "ACTIVE",
+            "quota_pause": "PAUSED_QUOTA",
+            "quota_resume": "ACTIVE",
+            "checkpoint": "PAUSED_CHECKPOINT",
+            "crash": "CRASHED_RESUMABLE",
+            "task_complete": "COMPLETED",
+            "abandon_authorized": "ABANDONED_AUTHORIZED",
+            "task_failed": "FAILED_TERMINAL",
+            "resume": "ACTIVE",
+        }
+        if event_kind not in state_map:
+            raise JualmError("unsupported_task_event_kind", event_kind)
+        if type(generation) is not int or generation < 1:
+            raise JualmError("invalid_generation")
+        now_iso = _utc_now()
+        now_ts = time.time()
+        target_state = state_map[event_kind]
+        with self._tx() as conn:
+            self._ensure_indexes(conn)
+            cur = conn.execute("SELECT * FROM task_lifecycle WHERE task_id=?", (task_id,)).fetchone()
+            if cur is not None:
+                if cur["provider"] != provider:
+                    raise JualmError("task_provider_mismatch", cur["provider"])
+                if generation < int(cur["generation"]):
+                    raise JualmError("stale_task_generation", f"{generation}<{cur['generation']}")
+                if event_seq is not None and int(event_seq) < int(cur["last_event_seq"]) and generation == int(cur["generation"]):
+                    raise JualmError("stale_task_event_sequence")
+                if event_seq is not None and int(event_seq) == int(cur["last_event_seq"]) and generation == int(cur["generation"]):
+                    if cur["terminal_state"] == target_state:
+                        d = dict(cur)
+                        d["deduplicated"] = True
+                        return d
+                    raise JualmError("task_event_sequence_conflict")
+                # Never downgrade explicit terminal completion back into COMPLETED duplicates or clobber resume
+            self._sync_task_lifecycle_in_tx(
+                conn,
+                task_id=task_id,
+                provider=provider,
+                generation=generation,
+                terminal_state=target_state,
+                resume_checkpoint_ref=resume_checkpoint_ref or None,
+                sequence=event_seq,
+                heartbeat_at=now_ts,
+                evidence_digest=evidence_digest or None,
+                policy_rev=policy_rev,
+                now_iso=now_iso,
+            )
+            row = dict(conn.execute("SELECT * FROM task_lifecycle WHERE task_id=?", (task_id,)).fetchone())
+            row["eligible_for_terminal_retirement"] = row["terminal_state"] in ("COMPLETED", "ABANDONED_AUTHORIZED")
+            row["deduplicated"] = False
+            return row
+
+    def evaluate_task_liveness(self, task_id: str, *, stale_heartbeat_seconds: float = 3600.0) -> dict:
+        """Classify task liveness fail-closed: expired heartbeat is STALE_UNKNOWN, NEVER disposable."""
+        _check_id(task_id, "task_id")
+        with self._tx() as conn:
+            self._ensure_indexes(conn)
+            row = conn.execute("SELECT * FROM task_lifecycle WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            return {
+                "task_id": task_id,
+                "stored_state": "UNKNOWN",
+                "effective_state": "STALE_UNKNOWN",
+                "resumable_or_protected": True,
+                "eligible_for_deletion": False,
+                "reason": "unregistered_task_fail_closed",
+            }
+        stored = row["terminal_state"]
+        age_sec = max(0.0, time.time() - float(row["heartbeat_at"] or 0.0))
+        if stored in ("COMPLETED", "ABANDONED_AUTHORIZED"):
+            return {
+                "task_id": task_id,
+                "generation": int(row["generation"]),
+                "stored_state": stored,
+                "effective_state": stored,
+                "heartbeat_age_seconds": round(age_sec, 2),
+                "resumable_or_protected": False,
+                "eligible_for_deletion": True,
+                "reason": f"explicit_terminal_state:{stored}",
+            }
+        if stored == "ACTIVE" and age_sec > float(stale_heartbeat_seconds):
+            return {
+                "task_id": task_id,
+                "generation": int(row["generation"]),
+                "stored_state": stored,
+                "effective_state": "STALE_UNKNOWN",
+                "heartbeat_age_seconds": round(age_sec, 2),
+                "resumable_or_protected": True,
+                "eligible_for_deletion": False,
+                "reason": "expired_heartbeat_fail_closed_not_abandonment",
+            }
+        return {
+            "task_id": task_id,
+            "generation": int(row["generation"]),
+            "stored_state": stored,
+            "effective_state": stored,
+            "heartbeat_age_seconds": round(age_sec, 2),
+            "resumable_or_protected": True,
+            "eligible_for_deletion": False,
+            "reason": f"non_terminal_or_resumable_state:{stored}",
+        }
 
     def publish_event(
         self,
@@ -1730,6 +1906,17 @@ class JualmBroker:
                         "WHERE task_id=? AND session_id=? AND role IN ('scratch','derived')",
                         (now_iso, task_id, session_id),
                     )
+                self._sync_task_lifecycle_in_tx(
+                    conn,
+                    task_id=task_id,
+                    provider=provider,
+                    generation=gen,
+                    terminal_state="ACTIVE",
+                    resume_checkpoint_ref=cid,
+                    sequence=sequence,
+                    heartbeat_at=now_ts,
+                    now_iso=now_iso,
+                )
                 result = {"status": "checkpoint_verified", "checkpoint_id": cid}
 
             elif event_type in ("subagent_start", "subagent_stop"):
@@ -1753,6 +1940,16 @@ class JualmBroker:
                     "AND state NOT IN ('VERIFIED_REMOVED','QUARANTINED','KEEP')",
                     (now_iso, session_id),
                 )
+                self._sync_task_lifecycle_in_tx(
+                    conn,
+                    task_id=task_id,
+                    provider=provider,
+                    generation=gen,
+                    terminal_state="PAUSED_QUOTA_OR_INTERRUPT",
+                    sequence=sequence,
+                    heartbeat_at=now_ts,
+                    now_iso=now_iso,
+                )
                 result = {"status": "interrupted_review_required", "session_id": session_id}
 
             elif event_type == "session_stop":
@@ -1761,12 +1958,32 @@ class JualmBroker:
                     "UPDATE sessions SET status='stopped_checkpoint', updated_at=? WHERE session_id=?",
                     (now_iso, session_id),
                 )
+                self._sync_task_lifecycle_in_tx(
+                    conn,
+                    task_id=task_id,
+                    provider=provider,
+                    generation=gen,
+                    terminal_state="PAUSED_CHECKPOINT",
+                    sequence=sequence,
+                    heartbeat_at=now_ts,
+                    now_iso=now_iso,
+                )
                 result = {"status": "stopped_checkpoint", "session_id": session_id}
 
             elif event_type == "session_end":
                 conn.execute(
                     "UPDATE sessions SET status='ended', updated_at=? WHERE session_id=?",
                     (now_iso, session_id),
+                )
+                self._sync_task_lifecycle_in_tx(
+                    conn,
+                    task_id=task_id,
+                    provider=provider,
+                    generation=gen,
+                    terminal_state="COMPLETED",
+                    sequence=sequence,
+                    heartbeat_at=now_ts,
+                    now_iso=now_iso,
                 )
                 # Provider termination does not prove writer/reader closure.
                 # Only the existing explicit release protocol may release claims.
@@ -1786,6 +2003,16 @@ class JualmBroker:
                     "WHERE session_id=? AND state NOT IN ('VERIFIED_REMOVED','QUARANTINED','KEEP')",
                     (now_iso, session_id),
                 )
+                self._sync_task_lifecycle_in_tx(
+                    conn,
+                    task_id=task_id,
+                    provider=provider,
+                    generation=gen,
+                    terminal_state="CRASHED_RESUMABLE",
+                    sequence=sequence,
+                    heartbeat_at=now_ts,
+                    now_iso=now_iso,
+                )
                 result = {"status": "crash_recorded_fail_closed", "session_id": session_id}
 
             elif event_type == "resume":
@@ -1795,6 +2022,16 @@ class JualmBroker:
                 conn.execute(
                     "UPDATE sessions SET generation=?, status='active', updated_at=? WHERE session_id=?",
                     (new_gen, now_iso, session_id),
+                )
+                self._sync_task_lifecycle_in_tx(
+                    conn,
+                    task_id=task_id,
+                    provider=provider,
+                    generation=new_gen,
+                    terminal_state="ACTIVE",
+                    sequence=sequence,
+                    heartbeat_at=now_ts,
+                    now_iso=now_iso,
                 )
                 result = {"status": "resumed", "session_id": session_id, "generation": new_gen}
 
@@ -2216,6 +2453,20 @@ class JualmBroker:
                                 conn.execute("BEGIN IMMEDIATE")
 
                                 try:
+                                    cur_gpause = self._get_policy(conn, "global_pause").get("paused", False)
+                                    cur_rrow = conn.execute("SELECT paused FROM roots WHERE root_id=?", (art["root_id"],)).fetchone()
+                                    if cur_gpause or cur_rrow is None or cur_rrow["paused"]:
+                                        conn.execute(
+                                            "UPDATE ops SET state='reconciled', finished_at=? WHERE op_id=?",
+                                            (_utc_now(), item_op_id),
+                                        )
+                                        conn.execute(
+                                            "UPDATE artifacts SET state='KEEP', keep_reason=?, version=version+1, updated_at=? WHERE artifact_id=?",
+                                            ("global_paused_mid_batch" if cur_gpause else "root_paused_mid_batch", _utc_now(), aid),
+                                        )
+                                        bump_reason("global_paused" if cur_gpause else "root_paused_or_unverified")
+                                        gpause = bool(cur_gpause)
+                                        break
                                     post_commit_st = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
                                     if (
                                         not stat.S_ISREG(post_commit_st.st_mode)
@@ -2345,6 +2596,7 @@ class JualmBroker:
                 free_after=free_after,
                 sample_basenames=sample_basenames,
                 elapsed_ms=round((time.monotonic() - started) * 1000.0, 3),
+                mutated_dev_count=len(mutated_devs),
             )
             if session_id is None:
                 pol = self._get_policy(conn, "pressure_policy")
@@ -2352,6 +2604,10 @@ class JualmBroker:
                 self._set_policy(conn, "pressure_policy", pol)
             return {
                 "status": receipt["status"],
+                "action_mode": receipt["action_mode"],
+                "actual_outcome": receipt["actual_outcome"],
+                "trash_moved": receipt["trash_moved"],
+                "policy_rev": receipt["policy_rev"],
                 "receipt_id": receipt["receipt_id"],
                 "op_id": op_id,
                 "removed_count": removed_count,
@@ -2381,6 +2637,8 @@ class JualmBroker:
         free_after: int | None,
         sample_basenames: list[str],
         elapsed_ms: float,
+        mutated_dev_count: int = 0,
+        policy_rev: int = 1,
     ) -> dict:
         scope_where = "WHERE session_id=?" if session_id else ""
         scope_params = (session_id,) if session_id else ()
@@ -2428,17 +2686,27 @@ class JualmBroker:
                 unknown_count += c
                 unknown_bytes += lb
 
-        free_delta = (free_after - free_before) if (free_before is not None and free_after is not None and mode_reclaims(removed_count)) else (
-            (free_after - free_before) if (free_before is not None and free_after is not None) else None
-        )
+        free_delta = (free_after - free_before) if (free_before is not None and free_after is not None and mode_reclaims(removed_count)) else None
         if removed_count > 0:
             status = "ACTIVE_REMOVED"
+            action_mode = "PERMANENT_DELETE"
+            actual_outcome = "PERMANENTLY_DELETED"
+            causal_reclaim = free_delta if (mutated_dev_count <= 1 and free_delta is not None and free_delta > 0) else None
         elif quarantined_count > 0:
             status = "QUARANTINED_NO_RECLAIM"
+            action_mode = "QUARANTINE"
+            actual_outcome = "QUARANTINED"
+            causal_reclaim = 0
         elif unknown_count > 0:
             status = "RETAINED_WITH_REVIEW"
+            action_mode = "NONE"
+            actual_outcome = "RETAINED"
+            causal_reclaim = None
         else:
             status = "ACTIVE_NOOP_OR_RETAINED"
+            action_mode = "NONE"
+            actual_outcome = "RETAINED"
+            causal_reclaim = None
 
         if sess_row is not None:
             is_truncated = bool(sess_row["scan_truncated"])
@@ -2453,6 +2721,7 @@ class JualmBroker:
             "schema_version": 1,
             "receipt_id": receipt_id,
             "op_id": op_id,
+            "operation_id": op_id,
             "timestamp": _utc_now(),
             "trigger": trigger,
             "task_id": task_id,
@@ -2460,6 +2729,10 @@ class JualmBroker:
             "producer_id": producer_id,
             "provider": provider,
             "status": status,
+            "action_mode": action_mode,
+            "actual_outcome": actual_outcome,
+            "trash_moved": False,
+            "policy_rev": int(policy_rev),
             "generated": {
                 "count": gen_count,
                 "by_role": by_role,
@@ -2491,6 +2764,7 @@ class JualmBroker:
                 "free_before_bytes": free_before,
                 "free_after_bytes": free_after,
                 "free_delta_bytes": free_delta,
+                "causal_reclaim_bytes": causal_reclaim,
                 "note": "APFS physical reclaim may lag and includes concurrent host writes; never conflate with logical_bytes.",
             },
             "sample_basenames": sample_basenames,
@@ -2704,6 +2978,39 @@ class JualmBroker:
                         )
                     reconciled_enrollments += 1
 
+            # JUALM 2.1 (PSI-T04/T25): read-only reconcile of worktree_binding rows stuck in RETIRING
+            reconciled_worktrees = 0
+            wt_outcomes: dict[str, int] = {"UNKNOWN_EFFECT": 0, "RETAINED": 0}
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worktree_binding'").fetchone():
+                wt_rows = conn.execute("SELECT * FROM worktree_binding WHERE state='RETIRING'").fetchall()
+                if wt_rows:
+                    from . import jualm_adapters
+                for wt in wt_rows:
+                    wpath = wt["worktree_path"]
+                    mrepo = wt["main_repo_path"]
+                    exists_dir = os.path.lexists(wpath)
+                    registered_now = False
+                    if mrepo and os.path.isdir(mrepo):
+                        wt_map = jualm_adapters.GitWorktreeAdapter._parse_worktree_list(mrepo)
+                        registered_now = os.path.realpath(wpath) in wt_map or os.path.normpath(wpath) in {os.path.normpath(k) for k in wt_map}
+                    if not exists_dir and not registered_now:
+                        conn.execute(
+                            "UPDATE worktree_binding SET state='UNKNOWN_EFFECT', "
+                            "reason='reconciled_absent_after_crash_unverified_effect', updated_at=? "
+                            "WHERE worktree_id=?",
+                            (now_iso, wt["worktree_id"]),
+                        )
+                        wt_outcomes["UNKNOWN_EFFECT"] += 1
+                    else:
+                        conn.execute(
+                            "UPDATE worktree_binding SET state='RETAINED_WITH_REASON', "
+                            "reason='reconciled_present_after_crash_no_replay', updated_at=? "
+                            "WHERE worktree_id=?",
+                            (now_iso, wt["worktree_id"]),
+                        )
+                        wt_outcomes["RETAINED"] += 1
+                    reconciled_worktrees += 1
+
             pol = self._get_policy(conn, "pressure_policy")
             pol["last_orphan_epoch"] = now_ts
             self._set_policy(conn, "pressure_policy", pol)
@@ -2711,6 +3018,8 @@ class JualmBroker:
             "status": "RECONCILED",
             "reconciled_ops": reconciled,
             "reconciled_enrollments": reconciled_enrollments,
+            "reconciled_worktrees": reconciled_worktrees,
+            "actual_outcomes": wt_outcomes,
             "expired_leases": len(overdue),
         }
 
@@ -2862,6 +3171,7 @@ class JualmBroker:
             files = sorted(f for f in os.listdir(qdir) if f.endswith(".json") and not f.startswith("."))[:max_items]
             processed = 0
             sessions_to_sweep: list[tuple[str, str]] = []
+            worktrees_needing_evidence: set[str] = set()
             for fname in files:
                 fpath = os.path.join(qdir, fname)
                 retain_on_timeout = False
@@ -2898,6 +3208,72 @@ class JualmBroker:
                             task_id=tid,
                             session_id=sid,
                             provider=prov,
+                        )
+                    elif kind in ("release", "future_ref_remove"):
+                        with self._tx() as conn:
+                            rel_identity = conn.execute(
+                                "SELECT provider,task_id FROM sessions WHERE session_id=?",
+                                (sid,),
+                            ).fetchone()
+                        if rel_identity is not None:
+                            if rel_identity["provider"] != prov:
+                                raise JualmError("lifecycle_session_identity_mismatch")
+                            if tid_inferred:
+                                tid = rel_identity["task_id"]
+                        rel_res = self.publish_event(
+                            event_type=kind,
+                            event_id=ev_id,
+                            producer_id=pid,
+                            task_id=tid,
+                            session_id=sid,
+                            provider=prov,
+                            artifact_id=item.get("artifact_id"),
+                            lease_id=item.get("lease_id"),
+                            ref_id=item.get("ref_id"),
+                        )
+                        target_aid = rel_res.get("artifact_id") or item.get("artifact_id")
+                        with self._tx() as conn:
+                            if target_aid:
+                                el = conn.execute(
+                                    "SELECT 1 FROM artifacts WHERE artifact_id=? AND sealed_at IS NOT NULL "
+                                    "AND pinned=0 AND role IN ('scratch','derived') AND checkpoint_verified=1 "
+                                    "AND state NOT IN ('VERIFIED_REMOVED','QUARANTINED','KEEP','REVIEW') "
+                                    "AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.artifact_id=artifacts.artifact_id AND l.state IN ('active','expired')) "
+                                    "AND NOT EXISTS (SELECT 1 FROM refs r WHERE r.artifact_id=artifacts.artifact_id AND r.state='open')",
+                                    (target_aid,),
+                                ).fetchone()
+                            else:
+                                el = conn.execute(
+                                    "SELECT 1 FROM artifacts WHERE session_id=? AND sealed_at IS NOT NULL "
+                                    "AND pinned=0 AND role IN ('scratch','derived') AND checkpoint_verified=1 "
+                                    "AND state NOT IN ('VERIFIED_REMOVED','QUARANTINED','KEEP','REVIEW') "
+                                    "AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.artifact_id=artifacts.artifact_id AND l.state IN ('active','expired')) "
+                                    "AND NOT EXISTS (SELECT 1 FROM refs r WHERE r.artifact_id=artifacts.artifact_id AND r.state='open') LIMIT 1",
+                                    (sid,),
+                                ).fetchone()
+                        if el is not None:
+                            sessions_to_sweep.append((sid, kind))
+                    elif kind in ("task_complete", "abandon_authorized", "quota_pause", "quota_resume", "task_failed", "heartbeat"):
+                        with self._tx() as conn:
+                            tl_identity = conn.execute(
+                                "SELECT provider,task_id,generation FROM sessions WHERE session_id=?",
+                                (sid,),
+                            ).fetchone()
+                        if tl_identity is not None:
+                            if tl_identity["provider"] != prov:
+                                raise JualmError("lifecycle_session_identity_mismatch")
+                            if tid_inferred:
+                                tid = tl_identity["task_id"]
+                        eff_gen = int(item.get("generation") or (tl_identity["generation"] if tl_identity is not None else 1))
+                        self.publish_task_lifecycle_event(
+                            task_id=tid,
+                            provider=prov,
+                            event_kind=kind,
+                            generation=eff_gen,
+                            event_seq=item.get("sequence"),
+                            resume_checkpoint_ref=str(item.get("resume_checkpoint_ref") or ""),
+                            evidence_digest=str(item.get("evidence_digest") or ""),
+                            policy_rev=int(item.get("policy_rev") or 1),
                         )
                     elif kind in ("subagent_start", "interrupt"):
                         with self._tx() as conn:
@@ -3029,6 +3405,15 @@ class JualmBroker:
                                 sessions_to_sweep.append((sid, kind))
                         else:
                             sessions_to_sweep.append((sid, kind))
+                    if kind in ("task_complete", "abandon_authorized", "session_end"):
+                        # Queue events observe lifecycle. Worktree removal requires independent Git evidence.
+                        with self._tx() as conn:
+                            candidates = conn.execute(
+                                "SELECT worktree_id FROM worktree_binding WHERE (session_id=? OR task_id=?) "
+                                "AND retirement_intent=1 AND state IN ('BOUND_ACTIVE','TERMINAL_PENDING','ELIGIBLE')",
+                                (sid, tid),
+                            )
+                            worktrees_needing_evidence.update(row["worktree_id"] for row in candidates)
                     processed += 1
                 except JualmError as exc:
                     if exc.code in ("broker_flock_timeout", "broker_mutex_timeout"):
@@ -3062,7 +3447,17 @@ class JualmBroker:
                 seen_sweeps.add((sid, trig))
                 self.sweep(trigger=trig, session_id=sid)
                 sweeps += 1
-            return {"processed_events": processed, "sweeps": sweeps}
+
+            worktree_retirements = [
+                {
+                    "worktree_id": worktree_id,
+                    "status": "KEEP_TRUSTED_RETIREMENT_EVIDENCE_REQUIRED",
+                    "action_mode": "NONE",
+                    "actual_outcome": "RETAINED",
+                }
+                for worktree_id in sorted(worktrees_needing_evidence)
+            ]
+            return {"processed_events": processed, "sweeps": sweeps, "worktree_retirements": worktree_retirements}
         finally:
             try:
                 fcntl.flock(lfd, fcntl.LOCK_UN)
@@ -3271,7 +3666,7 @@ class JualmBroker:
 
 
 def mode_reclaims(removed_count: int) -> bool:
-    return removed_count >= 0
+    return removed_count > 0
 
 
 class _ThreadedUnixStreamServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):

@@ -342,6 +342,7 @@ def tick(state_dir):
     from .authority import ManagedAuthority
     from .managed_cli import _capability
     started = time.monotonic()
+    tick_now = int(time.time())
     discovery = agent_observer.observe_agents()
     new = {'count': 0, 'bytes': 0}
     candidate = {'count': 0, 'bytes': 0}
@@ -363,7 +364,7 @@ def tick(state_dir):
             if row['status'] != 'success' or not row['disposable']:
                 skip(row['status'])
                 continue
-            now = int(time.time())
+            now = tick_now
             if row['finished_at'] is None or not 0 <= now - row['finished_at'] >= row['retention']:
                 skip('retention_or_clock')
                 continue
