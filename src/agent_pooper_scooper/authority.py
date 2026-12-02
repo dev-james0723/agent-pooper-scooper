@@ -270,12 +270,16 @@ class ManagedAuthority:
                         os.close(fd)
                     conn = cls._connect(path)
                     try:
-                        conn.executescript("CREATE TABLE state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);"
+                        # Begin inside executescript so the schema and its
+                        # initial state share one durable SQLite commit.
+                        conn.executescript("BEGIN IMMEDIATE;"
+                                           "CREATE TABLE state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);"
                                            "CREATE TABLE approvals (id TEXT PRIMARY KEY, body TEXT NOT NULL);"
                                            "CREATE TABLE intents (operation TEXT, artifact TEXT, hash TEXT, body TEXT, outcome TEXT, receipt TEXT, PRIMARY KEY(operation,artifact));"
                                            "CREATE TABLE requests (id TEXT PRIMARY KEY, hash TEXT, result TEXT);"
                                            "CREATE TABLE notifications (id TEXT PRIMARY KEY, hash TEXT, body TEXT);")
                         conn.execute("INSERT INTO state VALUES(1,?)", (_json(state),))
+                        conn.commit()
                     finally:
                         conn.close()
                     _flush(control)
