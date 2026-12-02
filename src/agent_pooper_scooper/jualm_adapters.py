@@ -169,10 +169,11 @@ def _live_process_snapshot_with_status(*, include_lsof: bool = True, deadline_mo
             try:
                 r = _run([lsof_bin, "-nP", "-d", "cwd", "-Fn"], timeout=remaining(8.0))
                 if r.returncode in (0, 1):
-                    lsof_complete = not r.stderr.strip()
                     for line in r.stdout.splitlines():
                         if line.startswith("n/"):
                             cwds.add(os.path.normpath(line[1:]))
+                    # A system-wide CWD query with no absolute paths has no coverage.
+                    lsof_complete = r.returncode == 0 and bool(cwds) and not r.stderr.strip()
             except (OSError, subprocess.SubprocessError):
                 lsof_complete = False
         else:
