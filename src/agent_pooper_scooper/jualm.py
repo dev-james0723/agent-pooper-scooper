@@ -2231,8 +2231,28 @@ class JualmBroker:
 
         with self._tx() as conn:
             self._ensure_indexes(conn)
-            self._reconcile_reboot_mount_identities(conn)
             gpause = self._get_policy(conn, "global_pause").get("paused", False)
+            if gpause:
+                # Pause is checked before root identity, capacity, or lease work.
+                # Record only current ledger state; no maintenance epoch advances.
+                scope_filter = " AND session_id=?" if session_id else ""
+                scope_params = (session_id,) if session_id else ()
+                paused_total = conn.execute(
+                    "SELECT COUNT(*) FROM artifacts "
+                    f"WHERE state NOT IN ('VERIFIED_REMOVED','QUARANTINED'){scope_filter}",
+                    scope_params,
+                ).fetchone()[0]
+                if paused_total:
+                    bump_reason("global_paused", int(paused_total))
+                receipt = self._build_and_store_receipt(
+                    conn, op_id=op_id, trigger=trigger, session_id=session_id,
+                    removed_count=0, removed_logical=0, removed_allocated=0,
+                    quarantined_count=0, retained_reasons=retained_reasons,
+                    free_before=None, free_after=None, sample_basenames=[],
+                    elapsed_ms=round((time.monotonic() - started) * 1000, 3),
+                )
+                return self._sweep_result(receipt)
+            self._reconcile_reboot_mount_identities(conn)
             roots_map = {r["root_id"]: dict(r) for r in conn.execute("SELECT * FROM roots").fetchall()}
             sessions_map = {s["session_id"]: dict(s) for s in conn.execute("SELECT * FROM sessions").fetchall()}
             now_ts = time.time()
@@ -2254,64 +2274,55 @@ class JualmBroker:
             scope_filter = " AND a.session_id=?" if session_id else ""
             scope_params: tuple = (session_id,) if session_id else ()
 
-            if gpause:
-                paused_total = conn.execute(
-                    f"SELECT COUNT(*) AS c FROM artifacts a WHERE a.state NOT IN ('VERIFIED_REMOVED','QUARANTINED'){scope_filter}",
-                    scope_params,
-                ).fetchone()["c"]
-                if paused_total:
-                    bump_reason("global_paused", int(paused_total))
-                candidates = []
-            else:
-                non_actionable_rows = conn.execute(
-                    "SELECT "
-                    "(CASE WHEN r.root_id IS NULL OR r.ac_owned != 0 OR r.canary_verified = 0 OR r.paused != 0 THEN 1 ELSE 0 END) AS root_blocked, "
-                    "(CASE WHEN a.state = 'RESERVED' OR EXISTS ("
-                    "  SELECT 1 FROM ops o WHERE o.artifact_id = a.artifact_id AND o.state IN ('intent','unknown')"
-                    ") THEN 1 ELSE 0 END) AS has_pending_op, "
-                    "a.state, a.pinned, a.role, a.keep_reason, "
-                    "(CASE WHEN a.sealed_at IS NULL THEN 1 ELSE 0 END) AS is_unsealed, "
-                    "COUNT(*) AS cnt "
-                    "FROM artifacts a LEFT JOIN roots r ON a.root_id = r.root_id "
-                    f"WHERE a.state NOT IN ('VERIFIED_REMOVED','QUARANTINED'){scope_filter} "
-                    "AND (r.root_id IS NULL OR r.ac_owned != 0 OR r.canary_verified = 0 OR r.paused != 0 "
-                    "     OR a.state NOT IN ('SEALED','ELIGIBLE','WAITING_REFS') OR a.sealed_at IS NULL "
-                    "     OR a.pinned != 0 OR a.role NOT IN ('scratch','derived') "
-                    "     OR EXISTS (SELECT 1 FROM ops o WHERE o.artifact_id = a.artifact_id AND o.state IN ('intent','unknown'))) "
-                    "GROUP BY root_blocked, has_pending_op, a.state, a.pinned, a.role, a.keep_reason, is_unsealed",
-                    scope_params,
-                ).fetchall()
-                for srow in non_actionable_rows:
-                    cnt = int(srow["cnt"])
-                    if srow["root_blocked"]:
-                        bump_reason("root_paused_or_unverified", cnt)
-                    elif srow["state"] == "REVIEW":
-                        bump_reason(srow["keep_reason"] or "review_required", cnt)
-                    elif srow["pinned"]:
-                        bump_reason("pinned", cnt)
-                    elif srow["role"] not in DISPOSABLE_ROLES:
-                        bump_reason(f"role_{srow['role']}", cnt)
-                    elif srow["has_pending_op"]:
-                        bump_reason("pending_op_reconcile_required", cnt)
-                    elif srow["state"] == "KEEP":
-                        bump_reason(srow["keep_reason"] or "retained_keep", cnt)
-                    elif srow["is_unsealed"] or srow["state"] in ("REGISTERED", "WRITING"):
-                        bump_reason("unsealed", cnt)
-                    else:
-                        bump_reason(srow["keep_reason"] or f"state_{srow['state']}", cnt)
+            non_actionable_rows = conn.execute(
+                "SELECT "
+                "(CASE WHEN r.root_id IS NULL OR r.ac_owned != 0 OR r.canary_verified = 0 OR r.paused != 0 THEN 1 ELSE 0 END) AS root_blocked, "
+                "(CASE WHEN a.state = 'RESERVED' OR EXISTS ("
+                "  SELECT 1 FROM ops o WHERE o.artifact_id = a.artifact_id AND o.state IN ('intent','unknown')"
+                ") THEN 1 ELSE 0 END) AS has_pending_op, "
+                "a.state, a.pinned, a.role, a.keep_reason, "
+                "(CASE WHEN a.sealed_at IS NULL THEN 1 ELSE 0 END) AS is_unsealed, "
+                "COUNT(*) AS cnt "
+                "FROM artifacts a LEFT JOIN roots r ON a.root_id = r.root_id "
+                f"WHERE a.state NOT IN ('VERIFIED_REMOVED','QUARANTINED'){scope_filter} "
+                "AND (r.root_id IS NULL OR r.ac_owned != 0 OR r.canary_verified = 0 OR r.paused != 0 "
+                "     OR a.state NOT IN ('SEALED','ELIGIBLE','WAITING_REFS') OR a.sealed_at IS NULL "
+                "     OR a.pinned != 0 OR a.role NOT IN ('scratch','derived') "
+                "     OR EXISTS (SELECT 1 FROM ops o WHERE o.artifact_id = a.artifact_id AND o.state IN ('intent','unknown'))) "
+                "GROUP BY root_blocked, has_pending_op, a.state, a.pinned, a.role, a.keep_reason, is_unsealed",
+                scope_params,
+            ).fetchall()
+            for srow in non_actionable_rows:
+                cnt = int(srow["cnt"])
+                if srow["root_blocked"]:
+                    bump_reason("root_paused_or_unverified", cnt)
+                elif srow["state"] == "REVIEW":
+                    bump_reason(srow["keep_reason"] or "review_required", cnt)
+                elif srow["pinned"]:
+                    bump_reason("pinned", cnt)
+                elif srow["role"] not in DISPOSABLE_ROLES:
+                    bump_reason(f"role_{srow['role']}", cnt)
+                elif srow["has_pending_op"]:
+                    bump_reason("pending_op_reconcile_required", cnt)
+                elif srow["state"] == "KEEP":
+                    bump_reason(srow["keep_reason"] or "retained_keep", cnt)
+                elif srow["is_unsealed"] or srow["state"] in ("REGISTERED", "WRITING"):
+                    bump_reason("unsealed", cnt)
+                else:
+                    bump_reason(srow["keep_reason"] or f"state_{srow['state']}", cnt)
 
-                candidates = conn.execute(
-                    "SELECT a.* FROM artifacts a JOIN roots r ON a.root_id = r.root_id "
-                    f"WHERE a.state IN ('SEALED','ELIGIBLE','WAITING_REFS'){scope_filter} "
-                    "AND a.sealed_at IS NOT NULL "
-                    "AND a.pinned = 0 AND a.role IN ('scratch','derived') "
-                    "AND r.ac_owned = 0 AND r.canary_verified = 1 AND r.paused = 0 "
-                    "AND NOT EXISTS (SELECT 1 FROM ops o WHERE o.artifact_id = a.artifact_id AND o.state IN ('intent','unknown')) "
-                    "ORDER BY "
-                    "CASE WHEN a.checkpoint_verified = 1 THEN 0 ELSE 1 END ASC, "
-                    "a.updated_at ASC",
-                    scope_params,
-                ).fetchall()
+            candidates = conn.execute(
+                "SELECT a.* FROM artifacts a JOIN roots r ON a.root_id = r.root_id "
+                f"WHERE a.state IN ('SEALED','ELIGIBLE','WAITING_REFS'){scope_filter} "
+                "AND a.sealed_at IS NOT NULL "
+                "AND a.pinned = 0 AND a.role IN ('scratch','derived') "
+                "AND r.ac_owned = 0 AND r.canary_verified = 1 AND r.paused = 0 "
+                "AND NOT EXISTS (SELECT 1 FROM ops o WHERE o.artifact_id = a.artifact_id AND o.state IN ('intent','unknown')) "
+                "ORDER BY "
+                "CASE WHEN a.checkpoint_verified = 1 THEN 0 ELSE 1 END ASC, "
+                "a.updated_at ASC",
+                scope_params,
+            ).fetchall()
 
             before_by_dev: dict[int, int] = {}
             probe_specs_by_dev: dict[int, tuple[str, int | None, int | None]] = {}
@@ -2718,24 +2729,30 @@ class JualmBroker:
                 pol = self._get_policy(conn, "pressure_policy")
                 pol["last_sweep_epoch"] = time.time()
                 self._set_policy(conn, "pressure_policy", pol)
-            return {
-                "status": receipt["status"],
-                "action_mode": receipt["action_mode"],
-                "actual_outcome": receipt["actual_outcome"],
-                "trash_moved": receipt["trash_moved"],
-                "policy_rev": receipt["policy_rev"],
-                "receipt_id": receipt["receipt_id"],
-                "op_id": op_id,
-                "removed_count": removed_count,
-                "removed_logical_bytes": removed_logical,
-                "removed_allocated_bytes": removed_allocated,
-                "quarantined_count": quarantined_count,
-                "retained": receipt["retained"],
-                "unknown": receipt["unknown"],
-                "capacity": receipt["capacity"],
-                "formatted_receipt": receipt["formatted_receipt"],
-                "elapsed_ms": receipt["elapsed_ms"],
-            }
+            return self._sweep_result(receipt)
+
+    @staticmethod
+    def _sweep_result(receipt: dict) -> dict:
+        """Use the same public result schema for active and paused sweeps."""
+        removed = receipt["verified_removed"]
+        return {
+            "status": receipt["status"],
+            "action_mode": receipt["action_mode"],
+            "actual_outcome": receipt["actual_outcome"],
+            "trash_moved": receipt["trash_moved"],
+            "policy_rev": receipt["policy_rev"],
+            "receipt_id": receipt["receipt_id"],
+            "op_id": receipt["op_id"],
+            "removed_count": removed["count"],
+            "removed_logical_bytes": removed["logical_bytes"],
+            "removed_allocated_bytes": removed["allocated_bytes"],
+            "quarantined_count": receipt["quarantined"]["count"],
+            "retained": receipt["retained"],
+            "unknown": receipt["unknown"],
+            "capacity": receipt["capacity"],
+            "formatted_receipt": receipt["formatted_receipt"],
+            "elapsed_ms": receipt["elapsed_ms"],
+        }
 
     def _build_and_store_receipt(
         self,
@@ -3273,7 +3290,12 @@ class JualmBroker:
         return qid
 
     def drain_event_queue(self, *, max_items: int = 128) -> dict:
-        """Drain queued hook events asynchronously and execute bounded eligible sweeps."""
+        """Drain hook events unless paused; sweep budgets are cooperative."""
+        # Detached hook drains enter here directly, bypassing the scheduler.
+        # Preserve envelopes while paused instead of allocating or scanning roots.
+        with self._tx() as conn:
+            if self._get_policy(conn, "global_pause").get("paused", False):
+                return {"processed_events": 0, "sweeps": 0, "skipped": "global_paused"}
         qdir = os.path.join(self.state_dir, "queue")
         if not os.path.isdir(qdir):
             return {"processed_events": 0, "sweeps": 0}
@@ -3743,7 +3765,27 @@ class JualmBroker:
         }
 
     def run_background_maintenance(self, *, now: float | None = None) -> dict:
-        """Execute immediate event-queue drain plus bounded 5m sweep, 30m orphan reconcile, and 24h audit."""
+        """Run due maintenance with cooperative budgets, or read metadata while paused."""
+        # This must precede even the external-writer-lock branch, which otherwise
+        # evaluates pressure and traverses managed-root filesystems.
+        with self._tx() as conn:
+            if self._get_policy(conn, "global_pause").get("paused", False):
+                policy = self._get_policy(conn, "pressure_policy")
+                return {
+                    "status": "global_paused",
+                    "controller_step": {"status": "global_paused", "ran": False},
+                    "processed_events": 0,
+                    "queue_sweeps": 0,
+                    "sweep_ran": False,
+                    "sweep_removed_count": 0,
+                    "sweep_removed_bytes": 0,
+                    "orphan_reconcile_ran": False,
+                    "reconciled_ops": 0,
+                    "daily_audit_ran": False,
+                    "discovery_step": {"status": "global_paused"},
+                    "pressure_mode": policy.get("mode", "unknown"),
+                    "pressure_mode_source": "stored_policy",
+                }
         ext_lock = self._external_writer_lock_held()
         if ext_lock is not None:
             return {
@@ -3801,7 +3843,8 @@ class JualmBroker:
                 self.compact_audit(now=ts)
             audit_ran = True
 
-        # JUALM 2.0 bounded incremental discovery step (<= 1.0s budget per background tick)
+        # JUALM 2.0 incremental discovery uses a cooperative 1.0s loop budget.
+        # This does not interrupt a blocking filesystem syscall.
         discovery_step = None
         try:
             from . import jualm_discovery

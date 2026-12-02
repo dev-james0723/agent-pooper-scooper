@@ -40,6 +40,24 @@ state, enrollment records, and native receipts are partitioned to avoid duplicat
 counting. A measured change in free disk capacity is not attributed causally to
 this collector.
 
+A global pause makes background maintenance and detached hook queue drains return
+from local broker metadata before managed-root traversal or capacity probes.
+Queued envelopes remain unchanged, and skipped maintenance does not advance its
+epochs. A directly invoked paused sweep records the existing receipt schema with
+zero removals and unmeasured capacity values. Its retained counts come from the
+ledger; it does not expire leases or inspect artifact paths.
+
+Explicit scratch admission, pressure evaluation, and status queries retain their
+existing behavior and can access unpaused roots. Per-root pause remains a
+separate control. Loop deadlines on unpaused work are cooperative; they cannot
+interrupt a blocked filesystem syscall. The local state filesystem can also
+block. This repair does not establish a hard wall-clock bound for those cases.
+
+Hook enqueue currently has no aggregate queue count or byte cap. Prolonged
+global pause can accumulate envelopes; this repair preserves them rather than
+discarding lifecycle evidence. SessionStart guidance describes the configured
+integration, not proof that scratch allocation or collection succeeded.
+
 ## Release evidence
 
 Before a scoped pilot, require the canonical local CI pipeline on a clean

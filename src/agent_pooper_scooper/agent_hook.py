@@ -1,7 +1,7 @@
-"""Advisory SessionStart guidance AND non-blocking JUALM v1.0 lifecycle hook adapter.
+"""Advisory SessionStart guidance AND JUALM 2.0 lifecycle hook adapter.
 
 When invoked without ``--state-dir``, preserves exact legacy advisory behavior.
-When invoked with ``--state-dir``, allocates bounded managed scratch on SessionStart,
+When invoked with ``--state-dir``, attempts bounded scratch allocation on SessionStart,
 enqueues lifecycle events asynchronously (<25ms, zero deletion inside blocking hook),
 spawns a detached queue drain, and delivers deduplicated same-thread GC receipts.
 """
@@ -31,8 +31,9 @@ When enabled and the diagnostic fits a noninteractive 16 MiB/3600-second batch, 
 Use literal argv, not a new shell wrapper. Do not wrap an entire agent, interactive command, primary deliverable, backup, export, model download or important output. Child-created source/build files are not captured or cleaned. APS retains failed/incomplete runs and supports hold/disable; successful disposable captured output becomes eligible after its recorded retention. Never relabel old or unknown native files as disposable. Respect all existing command approvals and sandbox boundaries. If enrollment fails, inspect whether the command started before any retry; never rerun an ambiguous command automatically. Startup guidance is not proof that a task is enrolled or any bytes were removed. Report only confirmed receipts; reclaimed SSD capacity remains unknown.'''
 
 JUALM_GUIDE_TEMPLATE = (
-    "JUALM 2.0 active artifact lifecycle & storage intelligence is enabled for enrolled managed scratch. "
-    "Allocated bounded scratch ready (external SSD preferred when mounted); browser downloads/captures isolated from Downloads. "
+    "JUALM 2.0 artifact lifecycle and storage intelligence integration is configured. "
+    "Use only confirmed allocated scratch and browser directories (external SSD preferred when available); "
+    "honor runtime and root pauses. Startup guidance is not proof of allocation or cleanup. "
     "Avoid redundant files, reuse canonical deliverables, write disposable outputs into allocated scratch/disposable or register via "
     "'$HOME/.local/bin/aps jualm event --state-dir \"$HOME/.local/share/agent-pooper-scooper/jualm\"', "
     "seal after write closes, verify checkpoints, and relay any emitted '🧹 GC Receipt' in this originating chat without inventing counts."

@@ -337,7 +337,10 @@ def set_hold(state_dir, enrollment_id, hold=True):
 
 
 def tick(state_dir):
-    """One bounded pass. Never reconcile, retry or regrant ambiguous effects."""
+    """One pass with cooperative budgets; blocking filesystem I/O may exceed them.
+
+    Never reconcile, retry or regrant ambiguous effects.
+    """
     from . import agent_observer, executor, runner
     from .authority import ManagedAuthority
     from .managed_cli import _capability
