@@ -336,7 +336,11 @@ def _run(args) -> int:
                     )
                 )
             if args.reserve_action == "adjust":
-                return _emit(ctrl.adjust_reservation(args.reservation_id, committed_bytes=args.committed_bytes))
+                return _emit(
+                    ctrl.adjust_reservation(
+                        args.reservation_id, committed_bytes=args.committed_bytes, generation=args.generation,
+                    )
+                )
             if args.reserve_action == "release":
                 return _emit(ctrl.release_reservation(args.reservation_id))
             if args.reserve_action == "summary":
@@ -663,11 +667,12 @@ def add_commands(commands) -> None:
     ra.add_argument("--margin-bytes", type=int, default=0)
     ra.add_argument("--generation", type=int, default=1)
     ra.add_argument("--expected-uuid")
-    ra.add_argument("--require-external", action="store_true")
+    ra.add_argument("--require-external", action="store_true", help="require a separate volume with the pinned --expected-uuid")
 
     rj = add_state(rsv_sub.add_parser("adjust", help="record committed bytes against active reservation"))
     rj.add_argument("--reservation-id", required=True)
     rj.add_argument("--committed-bytes", type=int, required=True)
+    rj.add_argument("--generation", type=int)
 
     rl = add_state(rsv_sub.add_parser("release", help="release reservation after terminal state"))
     rl.add_argument("--reservation-id", required=True)

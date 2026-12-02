@@ -1,6 +1,7 @@
 """Acceptance & Adversarial Test Suite for JUALM v2.0 Proactive Storage Intelligence (PSI-T01 to PSI-T25)."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import gzip
 import hashlib
 import io
@@ -986,6 +987,75 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         rel = self.ctrl.release_reservation(rid)
         self.assertEqual(rel["state"], "RELEASED")
 
+    def test_external_verification_rejects_internal_mount_root(self) -> None:
+        destination = self.ctrl.verify_external_destination("/", require_separate_from_internal=True)
+        self.assertFalse(destination["eligible"])
+        self.assertEqual(destination["reason"], "destination_on_internal_volume")
+
+    def test_reservation_measures_headroom_after_waiting_for_broker(self) -> None:
+        competing = jualm_controller.StorageTargetController(jualm.JualmBroker(self.state_dir))
+        original_tx = self.broker._tx
+        free_bytes = 1_000
+
+        def destination(*args, **kwargs):
+            return {
+                "eligible": True, "volume_uuid": "test-volume",
+                "mount_path": self.root, "available_bytes": free_bytes,
+            }
+
+        with mock.patch.object(self.ctrl, "verify_external_destination", side_effect=destination):
+            first = self.ctrl.reserve_storage(task_id="first", volume_path=self.root, requested_bytes=600)
+            self.assertTrue(first["admitted"])
+
+            @contextmanager
+            def wait_for_competing_adjustment():
+                nonlocal free_bytes
+                free_bytes -= 500
+                competing.adjust_reservation(first["reservation_id"], committed_bytes=500)
+                with original_tx() as conn:
+                    yield conn
+
+            with mock.patch.object(self.broker, "_tx", side_effect=wait_for_competing_adjustment):
+                second = self.ctrl.reserve_storage(task_id="second", volume_path=self.root, requested_bytes=500)
+
+        self.assertFalse(second["admitted"])
+        self.assertEqual(second["effective_available_bytes"], 400)
+        self.assertEqual(self.ctrl.get_reservation_summary()["active_count"], 1)
+
+    def test_reservation_release_is_generation_fenced_and_idempotent(self) -> None:
+        task = "resumed_task"
+        old = self.ctrl.reserve_storage(task_id=task, volume_path=self.root, requested_bytes=4096)
+        new = self.ctrl.reserve_storage(task_id=task, volume_path=self.root, requested_bytes=4096, generation=2)
+        new_id = new["reservation_id"]
+        self.broker.publish_task_lifecycle_event(
+            task_id=task, provider="codex", event_kind="task_complete", generation=1, event_seq=1,
+        )
+        released = self.ctrl.release_reservation(old["reservation_id"])
+
+        with self.assertRaisesRegex(jualm.JualmError, "reservation_generation_mismatch"):
+            self.ctrl.reserve_storage(task_id=task, volume_path=self.root, requested_bytes=4096, generation=2)
+        with self.assertRaisesRegex(jualm.JualmError, "reservation_generation_mismatch"):
+            self.ctrl.release_reservation(new_id)
+        with self.assertRaisesRegex(jualm.JualmError, "reservation_generation_mismatch"):
+            self.ctrl.adjust_reservation(new_id, committed_bytes=512)
+
+        self.broker.publish_task_lifecycle_event(
+            task_id=task, provider="codex", event_kind="resume", generation=2, event_seq=1,
+        )
+        with self.assertRaisesRegex(jualm.JualmError, "reservation_generation_mismatch"):
+            self.ctrl.reserve_storage(task_id=task, volume_path=self.root, requested_bytes=4096, generation=1)
+        self.assertEqual(self.ctrl.get_reservation_summary()["active_count"], 1)
+        self.assertEqual(self.ctrl.release_reservation(old["reservation_id"]), released)
+        with self.assertRaisesRegex(jualm.JualmError, "cannot_release_non_terminal_task_reservation"):
+            self.ctrl.release_reservation(new_id)
+        with self.assertRaisesRegex(jualm.JualmError, "reservation_generation_mismatch"):
+            self.ctrl.adjust_reservation(new_id, committed_bytes=512, generation=1)
+        self.assertEqual(self.ctrl.adjust_reservation(new_id, committed_bytes=512, generation=2)["committed_bytes"], 512)
+        self.broker.publish_task_lifecycle_event(
+            task_id=task, provider="codex", event_kind="task_complete", generation=2, event_seq=2,
+        )
+        self.assertEqual(self.ctrl.release_reservation(new_id)["state"], "RELEASED")
+
     # ------------------------------------------------------------------
     # PSI-T13 & PSI-T14: Pressure forecast, UNKNOWN sparse/noisy & units
     # ------------------------------------------------------------------
@@ -1072,6 +1142,11 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
 
         r_acq = self._run_cli_json(["jualm", "reserve", "acquire", "--state-dir", self.state_dir, "--task-id", "task_cli1", "--volume-path", self.root, "--requested-bytes", "4096"])
         self.assertTrue(r_acq["admitted"])
+        adjusted = self._run_cli_json([
+            "jualm", "reserve", "adjust", "--state-dir", self.state_dir,
+            "--reservation-id", r_acq["reservation_id"], "--committed-bytes", "512", "--generation", "1",
+        ])
+        self.assertEqual(adjusted["committed_bytes"], 512)
         r_sum = self._run_cli_json(["jualm", "reserve", "summary", "--state-dir", self.state_dir])
         self.assertEqual(r_sum["active_count"], 1)
         self._run_cli_json(["jualm", "task-event", "--state-dir", self.state_dir, "--task-id", "task_cli1", "--provider", "codex", "--event-kind", "task_complete", "--sequence", "2"])

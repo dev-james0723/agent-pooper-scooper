@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -317,23 +318,30 @@ class StorageTargetController:
         internal_ref = "/System/Volumes/Data" if os.path.isdir("/System/Volumes/Data") else "/"
         try:
             st = os.lstat(norm)
-            int_st = os.lstat(internal_ref)
+            internal_devices = {os.lstat(internal_ref).st_dev, os.lstat("/").st_dev}
         except OSError as exc:
             return {"eligible": False, "reason": f"stat_failed:{exc}", "mount_path": norm, "never_spill_to_internal": True}
-        if require_separate_from_internal and int(st.st_dev) == int(int_st.st_dev) and not os.path.ismount(norm):
-            return {"eligible": False, "reason": "bare_unmounted_directory_on_internal_volume", "mount_path": norm, "never_spill_to_internal": True}
-        vol_uuid = jualm_discovery.get_volume_uuid(norm, refresh=True)
-        if expected_uuid and vol_uuid != expected_uuid:
-            return {"eligible": False, "reason": f"volume_uuid_mismatch:{vol_uuid}!={expected_uuid}", "mount_path": norm, "volume_uuid": vol_uuid, "never_spill_to_internal": True}
+        if require_separate_from_internal and st.st_dev in internal_devices:
+            return {"eligible": False, "reason": "destination_on_internal_volume", "mount_path": norm, "never_spill_to_internal": True}
+        if require_separate_from_internal and not expected_uuid:
+            return {"eligible": False, "reason": "expected_external_volume_uuid_required", "mount_path": norm, "never_spill_to_internal": True}
         try:
+            vol_uuid = jualm_discovery.get_volume_uuid(norm, refresh=True)
+            if expected_uuid and vol_uuid != expected_uuid:
+                return {"eligible": False, "reason": f"volume_uuid_mismatch:{vol_uuid}!={expected_uuid}", "mount_path": norm, "volume_uuid": vol_uuid, "never_spill_to_internal": True}
+            if require_separate_from_internal and sys.platform == "darwin" and vol_uuid.startswith("dev:"):
+                return {"eligible": False, "reason": "destination_volume_uuid_unavailable", "mount_path": norm, "never_spill_to_internal": True}
             vfs = os.statvfs(norm)
             if getattr(os, "ST_RDONLY", None) is not None and (vfs.f_flag & os.ST_RDONLY):
                 return {"eligible": False, "reason": "destination_read_only_mount", "mount_path": norm, "volume_uuid": vol_uuid, "never_spill_to_internal": True}
             if not os.access(norm, os.W_OK):
                 return {"eligible": False, "reason": "destination_not_writable", "mount_path": norm, "volume_uuid": vol_uuid, "never_spill_to_internal": True}
             avail = int(vfs.f_bavail * vfs.f_frsize)
+            current = os.lstat(norm)
         except OSError as exc:
-            return {"eligible": False, "reason": f"statvfs_failed:{exc}", "mount_path": norm, "volume_uuid": vol_uuid, "never_spill_to_internal": True}
+            return {"eligible": False, "reason": f"destination_probe_failed:{exc}", "mount_path": norm, "never_spill_to_internal": True}
+        if (current.st_dev, current.st_ino) != (st.st_dev, st.st_ino) or not stat.S_ISDIR(current.st_mode):
+            return {"eligible": False, "reason": "destination_changed_during_probe", "mount_path": norm, "never_spill_to_internal": True}
         if avail < max(0, int(required_bytes)):
             return {"eligible": False, "reason": f"insufficient_destination_headroom:{avail}<{required_bytes}", "mount_path": norm, "volume_uuid": vol_uuid, "available_bytes": avail, "never_spill_to_internal": True}
         return {
@@ -363,23 +371,26 @@ class StorageTargetController:
         """Atomically admit & reserve future storage capacity across concurrent tasks."""
         if requested_bytes < 0 or margin_bytes < 0:
             raise jualm.JualmError("invalid_reservation_bytes")
-        dest = self.verify_external_destination(
-            volume_path,
-            expected_uuid=expected_uuid,
-            required_bytes=int(requested_bytes) + int(margin_bytes),
-            require_separate_from_internal=require_external,
-        )
-        if not dest.get("eligible"):
-            return {"admitted": False, "reason": dest.get("reason", "destination_ineligible"), "destination": dest, "never_spill_to_internal": True}
-
-        vol_uuid = dest["volume_uuid"]
-        avail = int(dest["available_bytes"])
+        if type(generation) is not int or generation < 1:
+            raise jualm.JualmError("invalid_generation")
         need = int(requested_bytes) + int(margin_bytes)
-        now_ts = time.time()
-        now_iso = _utc_now()
-        rid = "res_" + uuid.uuid4().hex[:16]
         with self.broker._tx() as conn:
             jualm_discovery.ensure_v2_schema(conn)
+            task = conn.execute("SELECT generation FROM task_lifecycle WHERE task_id=?", (task_id,)).fetchone()
+            if task is not None and task["generation"] != generation:
+                raise jualm.JualmError("reservation_generation_mismatch")
+            # A producer can commit bytes and adjust its outstanding claim while
+            # another caller waits for this lock. Take both readings inside it.
+            dest = self.verify_external_destination(
+                volume_path,
+                expected_uuid=expected_uuid,
+                required_bytes=need,
+                require_separate_from_internal=require_external,
+            )
+            if not dest.get("eligible"):
+                return {"admitted": False, "reason": dest.get("reason", "destination_ineligible"), "destination": dest, "never_spill_to_internal": True}
+            vol_uuid = dest["volume_uuid"]
+            avail = int(dest["available_bytes"])
             outstanding = conn.execute(
                 "SELECT COALESCE(SUM(MAX(0, (requested_bytes + margin_bytes) - committed_bytes)), 0) AS rem "
                 "FROM storage_reservation WHERE volume_uuid=? AND state IN ('RESERVED','ADJUSTED')",
@@ -396,6 +407,9 @@ class StorageTargetController:
                     "effective_available_bytes": effective_avail,
                     "never_spill_to_internal": True,
                 }
+            now_ts = time.time()
+            now_iso = _utc_now()
+            rid = "res_" + uuid.uuid4().hex[:16]
             conn.execute(
                 "INSERT INTO storage_reservation("
                 "reservation_id,task_id,session_id,generation,volume_uuid,mount_path,"
@@ -423,6 +437,9 @@ class StorageTargetController:
                 raise jualm.JualmError("reservation_not_active", cur["state"])
             if generation is not None and int(cur["generation"]) != int(generation):
                 raise jualm.JualmError("reservation_generation_mismatch")
+            task = conn.execute("SELECT generation FROM task_lifecycle WHERE task_id=?", (cur["task_id"],)).fetchone()
+            if task is not None and task["generation"] != cur["generation"]:
+                raise jualm.JualmError("reservation_generation_mismatch")
             total_cap = int(cur["requested_bytes"]) + int(cur["margin_bytes"])
             new_committed = min(total_cap, max(int(cur["committed_bytes"]), int(committed_bytes)))
             conn.execute(
@@ -437,10 +454,17 @@ class StorageTargetController:
             cur = conn.execute("SELECT * FROM storage_reservation WHERE reservation_id=?", (reservation_id,)).fetchone()
             if cur is None:
                 raise jualm.JualmError("unknown_reservation", reservation_id)
+            if cur["state"] == "RELEASED":
+                return dict(cur)
             if require_terminal_if_tracked:
-                tl = conn.execute("SELECT terminal_state FROM task_lifecycle WHERE task_id=?", (cur["task_id"],)).fetchone()
-                if tl is not None and tl["terminal_state"] not in ("COMPLETED", "ABANDONED_AUTHORIZED", "FAILED_TERMINAL"):
-                    raise jualm.JualmError("cannot_release_non_terminal_task_reservation", tl["terminal_state"])
+                task = conn.execute(
+                    "SELECT generation, terminal_state FROM task_lifecycle WHERE task_id=?", (cur["task_id"],),
+                ).fetchone()
+                if task is not None:
+                    if task["generation"] != cur["generation"]:
+                        raise jualm.JualmError("reservation_generation_mismatch")
+                    if task["terminal_state"] not in ("COMPLETED", "ABANDONED_AUTHORIZED", "FAILED_TERMINAL"):
+                        raise jualm.JualmError("cannot_release_non_terminal_task_reservation", task["terminal_state"])
             conn.execute(
                 "UPDATE storage_reservation SET state='RELEASED', updated_at=? WHERE reservation_id=?",
                 (_utc_now(), reservation_id),
