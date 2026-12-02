@@ -20,6 +20,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -30,7 +31,7 @@ import tarfile
 import time
 import zipfile
 
-from . import disk, jualm, jualm_discovery, jualm_intelligence
+from . import disk, executor_platform, jualm, jualm_discovery, jualm_intelligence
 
 CLASS_A = jualm_intelligence.CLASS_A
 CLASS_B = jualm_intelligence.CLASS_B
@@ -246,6 +247,7 @@ def _safe_remove_directory_tree(
     path: str,
     *,
     expected_identity: tuple[int, int] | None = None,
+    mtime_cutoff_ns: int | None = None,
     forbid_git: bool = False,
     protected_exclusions: list[str] | tuple[str, ...] = (),
 ) -> tuple[int, int]:
@@ -281,7 +283,7 @@ def _safe_remove_directory_tree(
     files_removed = 0
     alloc_removed = 0
     seen_inodes: set[tuple[int, int]] = set()
-    verified_entries: dict[str, tuple[int, int, int, int]] = {}
+    verified_entries: dict[str, tuple[int, int, int, int, int]] = {}
 
     def _walk(cur_fd: int, directory: str, depth: int, *, remove: bool) -> None:
         nonlocal files_removed, alloc_removed
@@ -311,7 +313,9 @@ def _safe_remove_directory_tree(
                 not stat.S_ISREG(est.st_mode) or est.st_nlink != 1
             ):
                 raise jualm.JualmError("directory_entry_not_disposable_regular_file")
-            identity = (est.st_dev, est.st_ino, est.st_mode, est.st_ctime_ns)
+            if mtime_cutoff_ns is not None and not stat.S_ISDIR(est.st_mode) and est.st_mtime_ns > mtime_cutoff_ns:
+                raise jualm.JualmError("directory_entry_no_longer_stale", entry_path)
+            identity = (est.st_dev, est.st_ino, est.st_mode, est.st_ctime_ns, est.st_mtime_ns)
             if remove:
                 if verified_entries.get(entry_path) != identity:
                     raise jualm.JualmError("directory_entry_changed_since_preflight")
@@ -348,6 +352,8 @@ def _safe_remove_directory_tree(
                     os.close(sub_fd)
                 if remove:
                     os.rmdir(ent.name, dir_fd=cur_fd)
+        if remove and entries:
+            executor_platform.sync_directory(cur_fd)
 
     parent_fd, leaf = disk._open_parent(norm)
     try:
@@ -362,13 +368,18 @@ def _safe_remove_directory_tree(
             ):
                 raise jualm.JualmError("root_directory_toctou_mismatch", norm)
             try:
+                if mtime_cutoff_ns is not None and dst.st_mtime_ns > mtime_cutoff_ns:
+                    raise jualm.JualmError("directory_no_longer_stale", norm)
                 _walk(dfd, norm, 0, remove=False)
             except (OSError, jualm.JualmError) as exc:
                 raise _DirectoryPreflightError("directory_preflight_refused", str(exc)) from exc
+            if mtime_cutoff_ns is not None and os.fstat(dfd).st_mtime_ns > mtime_cutoff_ns:
+                raise _DirectoryPreflightError("directory_no_longer_stale", norm)
             _walk(dfd, norm, 0, remove=True)
         finally:
             os.close(dfd)
         os.rmdir(leaf, dir_fd=parent_fd)
+        executor_platform.sync_directory(parent_fd)
     finally:
         os.close(parent_fd)
     return files_removed, alloc_removed
@@ -2249,6 +2260,8 @@ class BuildCacheAdapter:
                         return retain("KEEP_CACHE_POLICY_REFUSED", "policy_revision_changed")
         proj_root, _eco, _cost, extra_stale = rule_match
         eff_stale = max(float(stale_hours), extra_stale, (policy or {}).get("min_stale_hours", 0))
+        if not math.isfinite(eff_stale):
+            return retain("KEEP_CACHE_POLICY_REFUSED", "invalid_staleness_threshold")
         active_cwds, live_ps, process_complete = _live_process_snapshot_with_status()
         if not dry_run and (not process_complete or not live_ps):
             return retain("KEEP_CACHE_PROCESS_INSPECTION_UNVERIFIED")
@@ -2296,18 +2309,33 @@ class BuildCacheAdapter:
             blocker = _cache_open_file_blocker(norm)
             if blocker:
                 return retain("KEEP_CACHE_IN_USE_OR_UNVERIFIED", blocker)
+            active_cwds, live_ps, process_complete = _live_process_snapshot_with_status()
+            if not process_complete or not live_ps:
+                return retain("KEEP_CACHE_PROCESS_INSPECTION_UNVERIFIED")
+            if _is_path_active(norm, active_cwds, live_ps) or _is_path_active(proj_root, active_cwds, live_ps):
+                return retain("KEEP_CACHE_IN_USE_OR_UNVERIFIED", "active_cache_or_project_in_use")
             exclusions = (*protected_exclusions, *(row["path"] for row in conn.execute("SELECT path FROM protected_exclusions")))
             denied, reason = jualm_intelligence.hard_deny_check(norm, protected_exclusions=exclusions)
             if denied:
                 return retain("KEEP_HARD_DENY", reason)
-            path_key = jualm_discovery.canonical_path_key(os.path.realpath(norm))
+            physical_path = os.path.realpath(norm)
+            path_key = jualm_discovery.canonical_path_key(physical_path)
             cache_id = "native_cache_" + hashlib.sha256(path_key.encode()).hexdigest()
-            pending = conn.execute(
-                "SELECT op_id FROM ops WHERE artifact_id=? AND action='build_cache_unlink' "
-                "AND state IN ('native_intent','native_unknown') LIMIT 1", (cache_id,),
-            ).fetchone()
-            if pending:
-                return {**retain("KEEP_CACHE_UNKNOWN_PRIOR_EFFECT"), "operation_id": pending["op_id"]}
+            for pending in conn.execute(
+                "SELECT op_id, expected_identity_json FROM ops WHERE action='build_cache_unlink' "
+                "AND state IN ('native_intent','native_unknown') ORDER BY created_at, op_id"
+            ):
+                try:
+                    prior_path = json.loads(pending["expected_identity_json"])["path"]
+                except (KeyError, TypeError, ValueError):
+                    prior_path = ""
+                if not isinstance(prior_path, str) or not os.path.isabs(prior_path) or "\x00" in prior_path:
+                    return {**retain("KEEP_CACHE_UNKNOWN_PRIOR_EFFECT", "pending_cache_path_unverifiable"),
+                            "operation_id": pending["op_id"]}
+                prior_path = os.path.realpath(prior_path)
+                if (jualm_discovery.path_matches_prefix(physical_path, prior_path)
+                        or jualm_discovery.path_matches_prefix(prior_path, physical_path)):
+                    return {**retain("KEEP_CACHE_UNKNOWN_PRIOR_EFFECT"), "operation_id": pending["op_id"]}
 
             operation_id = "op_cache_" + hashlib.sha256(f"{cache_id}:{time.time_ns()}".encode()).hexdigest()[:24]
             proof = json.dumps({"path": norm, "device": identity[0], "inode": identity[1]}, sort_keys=True)
@@ -2320,15 +2348,17 @@ class BuildCacheAdapter:
             conn.commit()
             conn.execute("BEGIN IMMEDIATE")
             try:
+                mtime_cutoff_ns = time.time_ns() - int(eff_stale * 3_600_000_000_000)
                 files_rm, alloc_rm = _safe_remove_directory_tree(
-                    norm, expected_identity=identity, forbid_git=True, protected_exclusions=exclusions,
+                    norm, expected_identity=identity, mtime_cutoff_ns=mtime_cutoff_ns,
+                    forbid_git=True, protected_exclusions=exclusions,
                 )
                 if os.path.lexists(norm):
                     raise jualm.JualmError("cache_still_present_after_removal")
             except _DirectoryPreflightError as exc:
                 conn.execute("UPDATE ops SET state='reconciled', finished_at=? WHERE op_id=?", (_utc_now(), operation_id))
                 return retain("KEEP_CACHE_PREFLIGHT_REFUSED", exc.code)
-            except (OSError, jualm.JualmError) as exc:
+            except (OSError, jualm.JualmError, executor_platform.PlatformUnavailable) as exc:
                 conn.execute("UPDATE ops SET state='native_unknown', finished_at=? WHERE op_id=?", (_utc_now(), operation_id))
                 return {**retain("CACHE_REMOVE_UNVERIFIED", str(exc)), "action_mode": "PERMANENT_DELETE",
                         "operation_id": operation_id, "actual_outcome": "UNKNOWN_EFFECT"}

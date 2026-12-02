@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from agent_pooper_scooper import (  # noqa: E402
     cli,
+    executor_platform,
     jualm,
     jualm_adapters,
     jualm_controller,
@@ -738,6 +739,84 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         self.assertEqual(result["status"], "KEEP_CACHE_IN_USE_OR_UNVERIFIED", result)
         self.assertEqual(result["reason"], "cache_has_open_files")
         self.assertTrue(os.path.isfile(cfile))
+
+    def test_cache_cleanup_retains_file_modified_after_recency_scan(self) -> None:
+        proj, cache, cfile = self._make_cold_project_cache()
+        self.ctrl.set_category_policy(
+            "build_caches", mode="auto_eligible", collection_mode="permanent_delete", allowed_roots=[proj],
+        )
+        adapter = jualm_adapters.BuildCacheAdapter
+        scan = adapter._scan_cache_recency
+
+        def rewrite_after_scan(path):
+            recency = scan(path)
+            Path(cfile).write_bytes(b"new output")
+            return recency
+
+        with mock.patch.object(adapter, "_scan_cache_recency", side_effect=rewrite_after_scan):
+            result = adapter.collect_cache(cache, stale_hours=24.0, broker=self.broker)
+
+        self.assertEqual(result["actual_outcome"], "RETAINED", result)
+        self.assertEqual(Path(cfile).read_bytes(), b"new output")
+
+    def test_cache_cleanup_rechecks_new_project_process_after_scan(self) -> None:
+        proj, cache, cfile = self._make_cold_project_cache()
+        self.ctrl.set_category_policy(
+            "build_caches", mode="auto_eligible", collection_mode="permanent_delete", allowed_roots=[proj],
+        )
+        snapshots = [(set(), "fixture idle\n", True), ({proj}, "fixture build\n", True)]
+        with (
+            mock.patch.object(jualm_adapters, "_live_process_snapshot_with_status", side_effect=snapshots),
+            mock.patch.object(
+                jualm_adapters, "_safe_remove_directory_tree", side_effect=AssertionError("active project was not retained"),
+            ) as remove,
+        ):
+            result = jualm_adapters.BuildCacheAdapter.collect_cache(cache, stale_hours=24.0, broker=self.broker)
+            remove.assert_not_called()
+
+        self.assertEqual(result["actual_outcome"], "RETAINED", result)
+        self.assertTrue(os.path.isfile(cfile))
+
+    def test_cache_cleanup_retains_parent_of_unknown_child_operation(self) -> None:
+        project = Path(self.root, "vite-project")
+        parent = project / "node_modules"
+        child = parent / ".vite"
+        child.mkdir(parents=True)
+        (project / "package.json").write_text("{}", encoding="utf-8")
+        (project / "package-lock.json").write_text("{}", encoding="utf-8")
+        content = child / "cache.bin"
+        content.write_bytes(b"fixture")
+        for path in (content, child, parent):
+            _age_path(str(path), 240.0)
+        self.ctrl.set_category_policy(
+            "build_caches", mode="auto_eligible", collection_mode="permanent_delete", allowed_roots=[str(project)],
+        )
+        adapter = jualm_adapters.BuildCacheAdapter
+
+        with mock.patch.object(jualm_adapters, "_safe_remove_directory_tree", side_effect=OSError("fixture interrupted removal")) as remove:
+            unknown = adapter.collect_cache(str(child), stale_hours=24.0, broker=self.broker)
+            self.assertEqual(unknown["actual_outcome"], "UNKNOWN_EFFECT", unknown)
+            held = adapter.collect_cache(str(parent), stale_hours=24.0, broker=self.broker)
+            self.assertEqual(held["status"], "KEEP_CACHE_UNKNOWN_PRIOR_EFFECT", held)
+            self.assertEqual(held["operation_id"], unknown["operation_id"])
+            remove.assert_called_once()
+
+        self.assertTrue(content.is_file())
+
+    def test_cache_cleanup_does_not_record_success_when_namespace_sync_fails(self) -> None:
+        proj, cache, _cfile = self._make_cold_project_cache()
+        self.ctrl.set_category_policy(
+            "build_caches", mode="auto_eligible", collection_mode="permanent_delete", allowed_roots=[proj],
+        )
+        with mock.patch.object(executor_platform, "sync_directory", side_effect=OSError("fixture namespace sync failed")):
+            result = jualm_adapters.BuildCacheAdapter.collect_cache(cache, stale_hours=24.0, broker=self.broker)
+
+        self.assertEqual(result["actual_outcome"], "UNKNOWN_EFFECT", result)
+        with self.broker._tx() as conn:
+            operation = conn.execute("SELECT state FROM ops WHERE op_id=?", (result["operation_id"],)).fetchone()
+            receipt = conn.execute("SELECT 1 FROM receipts WHERE op_id=?", (result["operation_id"],)).fetchone()
+        self.assertEqual(operation["state"], "native_unknown")
+        self.assertIsNone(receipt)
 
     # ------------------------------------------------------------------
     # PSI-T12 & PSI-T15: External destination checks & concurrent reservations
