@@ -326,11 +326,23 @@ class StorageTargetController:
         if require_separate_from_internal and not expected_uuid:
             return {"eligible": False, "reason": "expected_external_volume_uuid_required", "mount_path": norm, "never_spill_to_internal": True}
         try:
-            vol_uuid = jualm_discovery.get_volume_uuid(norm, refresh=True)
+            if sys.platform == "darwin" and require_separate_from_internal:
+                # diskutil identifies the mount itself. Write permissions belong
+                # to the requested directory, which may be below a root-owned mount.
+                mount = Path(os.path.realpath(norm))
+                while not mount.is_mount():
+                    mount = mount.parent
+                info = jualm_discovery.get_darwin_volume_info(str(mount))
+                vol_uuid = info.get("VolumeUUID")
+                if (
+                    mount.stat().st_dev != st.st_dev or info.get("MountPoint") != str(mount)
+                    or info.get("Internal") is not False or not isinstance(vol_uuid, str) or not vol_uuid
+                ):
+                    return {"eligible": False, "reason": "destination_external_volume_identity_unverified", "mount_path": norm, "never_spill_to_internal": True}
+            else:
+                vol_uuid = jualm_discovery.get_volume_uuid(norm, refresh=True)
             if expected_uuid and vol_uuid != expected_uuid:
                 return {"eligible": False, "reason": f"volume_uuid_mismatch:{vol_uuid}!={expected_uuid}", "mount_path": norm, "volume_uuid": vol_uuid, "never_spill_to_internal": True}
-            if require_separate_from_internal and sys.platform == "darwin" and vol_uuid.startswith("dev:"):
-                return {"eligible": False, "reason": "destination_volume_uuid_unavailable", "mount_path": norm, "never_spill_to_internal": True}
             vfs = os.statvfs(norm)
             if getattr(os, "ST_RDONLY", None) is not None and (vfs.f_flag & os.ST_RDONLY):
                 return {"eligible": False, "reason": "destination_read_only_mount", "mount_path": norm, "volume_uuid": vol_uuid, "never_spill_to_internal": True}

@@ -479,6 +479,26 @@ _SCHEMA_V21_STATEMENTS: tuple[str, ...] = tuple(
 _VOL_UUID_CACHE: dict[int, str] = {}
 
 
+def get_darwin_volume_info(path: str) -> dict:
+    if sys.platform != "darwin" or not os.path.exists("/usr/sbin/diskutil"):
+        return {}
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/diskutil", "info", "-plist", path],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=2.0,
+            check=False,
+        )
+        if result.returncode == 0 and result.stdout:
+            info = plistlib.loads(result.stdout)
+            if isinstance(info, dict):
+                return info
+    except (OSError, subprocess.SubprocessError, ValueError, plistlib.InvalidFileException):
+        pass
+    return {}
+
+
 def get_volume_uuid(path: str, *, refresh: bool = False) -> str:
     """Resolve persistent OS volume UUID without following leaf symlinks."""
     norm = os.path.normpath(os.path.abspath(path))
@@ -486,24 +506,8 @@ def get_volume_uuid(path: str, *, refresh: bool = False) -> str:
     dev = int(st.st_dev)
     if not refresh and dev in _VOL_UUID_CACHE:
         return _VOL_UUID_CACHE[dev]
-    if sys.platform == "darwin" and os.path.exists("/usr/sbin/diskutil"):
-        try:
-            r = subprocess.run(
-                ["/usr/sbin/diskutil", "info", "-plist", norm],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=2.0,
-                check=False,
-            )
-            if r.returncode == 0 and r.stdout:
-                info = plistlib.loads(r.stdout)
-                uid_val = str(info.get("VolumeUUID") or info.get("DiskUUID") or "").strip()
-                if uid_val:
-                    _VOL_UUID_CACHE[dev] = uid_val
-                    return uid_val
-        except Exception:
-            pass
-    val = f"dev:{dev}"
+    info = get_darwin_volume_info(norm)
+    val = str(info.get("VolumeUUID") or info.get("DiskUUID") or "").strip() or f"dev:{dev}"
     _VOL_UUID_CACHE[dev] = val
     return val
 
