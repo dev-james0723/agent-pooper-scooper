@@ -58,12 +58,15 @@ class EnrollmentTests(unittest.TestCase):
 
     def test_default_failed_timeout_limit_never_eligible(self):
         cases = [("print('primary')", False, {}), ("print('failed'); exit(7)", True, {}),
-                 ("import time; print('slow', flush=True); time.sleep(2)", True, {'timeout': .15}),
+                 ("import time; print('slow', flush=True); time.sleep(20)", True, {'timeout': 3}),
                  ("print('x'*10000)", True, {'max_output_bytes': 10})]
         for source, disposable, kw in cases:
-            self.run_task(source, disposable, **kw)
-            self.assertEqual(self.row()['status'], 'retained')
-            self.assertTrue(list((self.run_path() / 'store/artifacts').glob('*.blob')))
+            with self.subTest(options=kw):
+                receipt, _ = self.run_task(source, disposable, **kw)
+                if 'timeout' in kw:
+                    self.assertEqual(receipt['command']['capture_status'], 'timed_out')
+                self.assertEqual(self.row()['status'], 'retained')
+                self.assertTrue(list((self.run_path() / 'store/artifacts').glob('*.blob')))
 
     def test_incomplete_exception_retains_pending_no_replay(self):
         with mock.patch.object(runner, 'run_command', side_effect=RuntimeError):
