@@ -318,7 +318,8 @@ class StorageTargetController:
         internal_ref = "/System/Volumes/Data" if os.path.isdir("/System/Volumes/Data") else "/"
         try:
             st = os.lstat(norm)
-            internal_devices = {os.lstat(internal_ref).st_dev, os.lstat("/").st_dev}
+            data_dev = os.lstat(internal_ref).st_dev
+            internal_devices = {data_dev, os.lstat("/").st_dev}
         except OSError as exc:
             return {"eligible": False, "reason": f"stat_failed:{exc}", "mount_path": norm, "never_spill_to_internal": True}
         if require_separate_from_internal and st.st_dev in internal_devices:
@@ -326,18 +327,23 @@ class StorageTargetController:
         if require_separate_from_internal and not expected_uuid:
             return {"eligible": False, "reason": "expected_external_volume_uuid_required", "mount_path": norm, "never_spill_to_internal": True}
         try:
-            if sys.platform == "darwin" and require_separate_from_internal:
+            volume_mount = norm
+            if sys.platform == "darwin":
                 # diskutil identifies the mount itself. Write permissions belong
                 # to the requested directory, which may be below a root-owned mount.
-                mount = Path(os.path.realpath(norm))
-                while not mount.is_mount():
+                # APFS also exposes the Data volume through firmlinks such as /Users.
+                mount = Path(internal_ref if st.st_dev == data_dev else os.path.realpath(norm))
+                while mount != mount.parent and not mount.is_mount():
                     mount = mount.parent
-                info = jualm_discovery.get_darwin_volume_info(str(mount))
+                volume_mount = str(mount)
+                info = jualm_discovery.get_darwin_volume_info(volume_mount)
                 vol_uuid = info.get("VolumeUUID")
                 if (
-                    mount.stat().st_dev != st.st_dev or info.get("MountPoint") != str(mount)
-                    or info.get("Internal") is not False or not isinstance(vol_uuid, str) or not vol_uuid
+                    mount.stat().st_dev != st.st_dev or info.get("MountPoint") != volume_mount
+                    or not isinstance(vol_uuid, str) or not vol_uuid
                 ):
+                    return {"eligible": False, "reason": "destination_volume_identity_unverified", "mount_path": norm, "never_spill_to_internal": True}
+                if require_separate_from_internal and info.get("Internal") is not False:
                     return {"eligible": False, "reason": "destination_external_volume_identity_unverified", "mount_path": norm, "never_spill_to_internal": True}
             else:
                 vol_uuid = jualm_discovery.get_volume_uuid(norm, refresh=True)
@@ -360,6 +366,7 @@ class StorageTargetController:
             "eligible": True,
             "reason": "verified_external_destination",
             "mount_path": norm,
+            "volume_mount_path": volume_mount,
             "volume_uuid": vol_uuid,
             "dev": int(st.st_dev),
             "available_bytes": avail,
@@ -403,10 +410,16 @@ class StorageTargetController:
                 return {"admitted": False, "reason": dest.get("reason", "destination_ineligible"), "destination": dest, "never_spill_to_internal": True}
             vol_uuid = dest["volume_uuid"]
             avail = int(dest["available_bytes"])
+            mount = dest["volume_mount_path"]
+            mount_prefix = mount.rstrip("/") + "/"
+            # Retain preexisting claims recorded under a device alias. Device
+            # numbers can change on remount, so also match their saved mount path.
             outstanding = conn.execute(
                 "SELECT COALESCE(SUM(MAX(0, (requested_bytes + margin_bytes) - committed_bytes)), 0) AS rem "
-                "FROM storage_reservation WHERE volume_uuid=? AND state IN ('RESERVED','ADJUSTED')",
-                (vol_uuid,),
+                "FROM storage_reservation WHERE state IN ('RESERVED','ADJUSTED') AND ("
+                "volume_uuid=? OR (? NOT GLOB 'dev:*' AND volume_uuid GLOB 'dev:*' AND "
+                "(volume_uuid=? OR mount_path=? OR substr(mount_path,1,?)=?)))",
+                (vol_uuid, vol_uuid, f"dev:{dest['dev']}", mount, len(mount_prefix), mount_prefix),
             ).fetchone()["rem"]
             effective_avail = max(0, avail - int(outstanding or 0))
             if need > effective_avail:

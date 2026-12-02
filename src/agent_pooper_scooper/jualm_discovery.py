@@ -30,6 +30,7 @@ import time
 import unicodedata
 import urllib.parse
 import uuid
+from xml.parsers.expat import ExpatError
 
 from . import disk, executor_platform, jualm, planner
 
@@ -494,7 +495,7 @@ def get_darwin_volume_info(path: str) -> dict:
             info = plistlib.loads(result.stdout)
             if isinstance(info, dict):
                 return info
-    except (OSError, subprocess.SubprocessError, ValueError, plistlib.InvalidFileException):
+    except (OSError, subprocess.SubprocessError, ValueError, plistlib.InvalidFileException, ExpatError):
         pass
     return {}
 

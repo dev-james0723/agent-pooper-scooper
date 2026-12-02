@@ -1000,7 +1000,8 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         def destination(*args, **kwargs):
             return {
                 "eligible": True, "volume_uuid": "test-volume",
-                "mount_path": self.root, "available_bytes": free_bytes,
+                "mount_path": self.root, "volume_mount_path": self.root,
+                "dev": 20, "available_bytes": free_bytes,
             }
 
         with mock.patch.object(self.ctrl, "verify_external_destination", side_effect=destination):
@@ -1021,6 +1022,23 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         self.assertFalse(second["admitted"])
         self.assertEqual(second["effective_available_bytes"], 400)
         self.assertEqual(self.ctrl.get_reservation_summary()["active_count"], 1)
+
+    def test_storage_reservation_counts_preexisting_device_alias(self) -> None:
+        volume = {
+            "eligible": True, "volume_uuid": "test-volume", "mount_path": self.root,
+            "volume_mount_path": self.root, "dev": 20, "available_bytes": 1_000,
+        }
+        with mock.patch.object(self.ctrl, "verify_external_destination", return_value=volume):
+            first = self.ctrl.reserve_storage(task_id="first", volume_path=self.root, requested_bytes=600)
+            self.assertTrue(first["admitted"])
+            with self.broker._tx() as conn:
+                conn.execute(
+                    "UPDATE storage_reservation SET volume_uuid='dev:10', mount_path=? WHERE reservation_id=?",
+                    (os.path.join(self.root, "retired-child-path"), first["reservation_id"]),
+                )
+            second = self.ctrl.reserve_storage(task_id="second", volume_path=self.root, requested_bytes=500)
+        self.assertFalse(second["admitted"])
+        self.assertEqual(second["outstanding_reserved_bytes"], 600)
 
     def test_reservation_release_is_generation_fenced_and_idempotent(self) -> None:
         task = "resumed_task"
