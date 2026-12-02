@@ -681,7 +681,10 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
                 adapter.acquire_cache_lease(self.broker, cache_path=path, task_id="new-reader")
                 return result
 
-            with mock.patch.object(adapter, "_scan_cache_recency", side_effect=acquire_while_scanning):
+            with (
+                mock.patch.object(adapter, "_scan_cache_recency", side_effect=acquire_while_scanning),
+                mock.patch.object(jualm_adapters, "_live_process_snapshot_with_status", return_value=(set(), "fixture idle\n", True)),
+            ):
                 result = adapter.collect_cache(cache, stale_hours=24.0, broker=self.broker)
             self.assertEqual(result["status"], "KEEP_ACTIVE_CACHE_LEASE")
             remove.assert_not_called()
@@ -721,7 +724,11 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
             raise OSError("fixture stop after durable intent")
 
         adapter = jualm_adapters.BuildCacheAdapter
-        with mock.patch.object(jualm_adapters, "_safe_remove_directory_tree", side_effect=interrupted_remove) as remove:
+        with (
+            mock.patch.object(jualm_adapters, "_safe_remove_directory_tree", side_effect=interrupted_remove) as remove,
+            mock.patch.object(jualm_adapters, "_live_process_snapshot_with_status", return_value=(set(), "fixture idle\n", True)),
+            mock.patch.object(jualm_adapters, "_cache_open_file_blocker", return_value=None),
+        ):
             first = adapter.collect_cache(cache, stale_hours=24.0, broker=self.broker)
             self.assertEqual(first["actual_outcome"], "UNKNOWN_EFFECT")
             second = adapter.collect_cache(cache, stale_hours=24.0, broker=self.broker)
@@ -768,15 +775,19 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         )
         snapshots = [(set(), "fixture idle\n", True), ({proj}, "fixture build\n", True)]
         with (
-            mock.patch.object(jualm_adapters, "_live_process_snapshot_with_status", side_effect=snapshots),
+            mock.patch.object(jualm_adapters, "_live_process_snapshot_with_status", side_effect=snapshots) as scan,
+            mock.patch.object(jualm_adapters, "_cache_open_file_blocker") as open_files,
             mock.patch.object(
                 jualm_adapters, "_safe_remove_directory_tree", side_effect=AssertionError("active project was not retained"),
             ) as remove,
         ):
             result = jualm_adapters.BuildCacheAdapter.collect_cache(cache, stale_hours=24.0, broker=self.broker)
+            self.assertEqual(scan.call_count, 2)
+            open_files.assert_not_called()
             remove.assert_not_called()
 
         self.assertEqual(result["actual_outcome"], "RETAINED", result)
+        self.assertEqual(result["reason"], "active_cache_or_project_in_use")
         self.assertTrue(os.path.isfile(cfile))
 
     def test_cache_cleanup_retains_parent_of_unknown_child_operation(self) -> None:

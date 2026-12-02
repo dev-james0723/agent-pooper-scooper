@@ -2306,9 +2306,6 @@ class BuildCacheAdapter:
             lease_id = overlapping_lease(conn)
             if lease_id:
                 return {**retain("KEEP_ACTIVE_CACHE_LEASE"), "lease_id": lease_id}
-            blocker = _cache_open_file_blocker(norm)
-            if blocker:
-                return retain("KEEP_CACHE_IN_USE_OR_UNVERIFIED", blocker)
             active_cwds, live_ps, process_complete = _live_process_snapshot_with_status()
             if not process_complete or not live_ps:
                 return retain("KEEP_CACHE_PROCESS_INSPECTION_UNVERIFIED")
@@ -2337,6 +2334,9 @@ class BuildCacheAdapter:
                         or jualm_discovery.path_matches_prefix(prior_path, physical_path)):
                     return {**retain("KEEP_CACHE_UNKNOWN_PRIOR_EFFECT"), "operation_id": pending["op_id"]}
 
+            blocker = _cache_open_file_blocker(norm)
+            if blocker:
+                return retain("KEEP_CACHE_IN_USE_OR_UNVERIFIED", blocker)
             operation_id = "op_cache_" + hashlib.sha256(f"{cache_id}:{time.time_ns()}".encode()).hexdigest()[:24]
             proof = json.dumps({"path": norm, "device": identity[0], "inode": identity[1]}, sort_keys=True)
             conn.execute(
