@@ -55,7 +55,8 @@ def _run_step(name: str, cmd: list[str], *, cwd: Path, env: dict[str, str] | Non
         if proc.stdout:
             sys.stderr.write(proc.stdout[-4000:] + "\n")
         if proc.stderr:
-            sys.stderr.write(proc.stderr[-4000:] + "\n")
+            # Preserve complete summaries for several concurrent failures.
+            sys.stderr.write(proc.stderr[-20000:] + "\n")
         raise RuntimeError(f"step_failed:{name}:exit_{proc.returncode}")
     return {
         "name": name,

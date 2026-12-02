@@ -1647,8 +1647,15 @@ class LegacyEnrollmentBroker:
                             else ""
                         )
                         if reason_mid:
+                            # The shared policy guard reports the same pause a
+                            # second time; that alone must not revoke enrollment.
+                            non_pause_budget = bool(mid_budget) and not (
+                                (mid_gpause and mid_budget == "global_paused")
+                                or (mid_vpause and mid_budget == "volume_paused")
+                            )
                             transient_pause = bool(mid_gpause or mid_vpause) and not (
-                                mid_l1 or mid_revoked or not mid_scope or mid_denied or mid_proof or mid_budget or mid_open or mid_changed
+                                mid_l1 or mid_revoked or not mid_scope or mid_denied or mid_proof
+                                or non_pause_budget or mid_open or mid_changed
                             )
                             conn.execute(
                                 "UPDATE enrollment_records SET state=?, keep_reason=?, version=version+1, updated_at=? "

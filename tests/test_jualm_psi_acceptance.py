@@ -570,15 +570,33 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
                 "docker": {"build_cache_reclaimable_bytes": 4096, "active_builder_running": False},
             }],
         }
-        with mock.patch.object(adapter, "inspect", return_value=discovery) as inspect, mock.patch.object(
-            adapter, "reclaim_docker_build_cache", side_effect=AssertionError("unexpected Docker mutation path"),
-        ) as prune:
-            result = self.ctrl.run_cycle(
-                execute=True, search_roots=[self.root], include_worktrees=False,
-                include_caches=False, include_archives=False, include_duplicates=False,
-                include_enrolled=False,
+        Path(self.root, ".colima").mkdir()
+        cycle_args = dict(
+            execute=True, search_roots=[self.root], include_managed_scratch=False,
+            include_worktrees=False, include_caches=False, include_archives=False,
+            include_duplicates=False, include_enrolled=False, include_docker_cache=True,
+        )
+        with (
+            mock.patch.dict(os.environ, {"HOME": self.root}),
+            mock.patch.object(adapter, "inspect", return_value=discovery) as inspect,
+            mock.patch.object(
+                adapter, "reclaim_docker_build_cache",
+                side_effect=AssertionError("unexpected Docker mutation path"),
+            ) as prune,
+        ):
+            result = self.ctrl.run_cycle(**cycle_args)
+            inspect.assert_called_once_with(home=self.root)
+            prune.assert_not_called()
+
+            outside_docker = Path(self.root, "unrelated-docker-scope")
+            outside_docker.mkdir()
+            self.ctrl.set_category_policy(
+                "docker_build_cache", mode="auto_eligible",
+                collection_mode="permanent_delete", allowed_roots=[str(outside_docker)],
             )
-            inspect.assert_called_once()
+            inspect.reset_mock()
+            out_of_scope = self.ctrl.run_cycle(**cycle_args)
+            inspect.assert_not_called()
             prune.assert_not_called()
         self.assertEqual(result["accounting"]["verified_allocated_bytes_removed"], 0)
         actions = [action for action in result["actions"] if action["adapter"] == "docker_build_cache"]
@@ -586,6 +604,8 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         self.assertIn(actions[0]["actual_outcome"], ("CANDIDATE_ONLY", "RETAINED"))
         self.assertEqual(actions[0]["priority_score"], 0)
         self.assertEqual(actions[0]["guest_reclaimable_bytes"], 4096)
+        self.assertEqual(out_of_scope["accounting"]["verified_allocated_bytes_removed"], 0)
+        self.assertFalse(any(action["adapter"] == "docker_build_cache" for action in out_of_scope["actions"]))
 
     # ------------------------------------------------------------------
     # PSI-T11: Build cache lease protection, warm floor & permanent delete
@@ -759,12 +779,33 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         self.ctrl.set_category_policy(
             "build_caches", mode="auto_eligible", collection_mode="permanent_delete", allowed_roots=[proj],
         )
-        with open(cfile, "rb"):
-            _age_path(cfile, 120.0)
+        # The fixture was aged before registration. Changing timestamps here
+        # would invalidate its identity proof before native open-FD inspection.
+        self.assertFalse(Path(os.getcwd()).is_relative_to(proj))
+        with (
+            open(cfile, "rb"),
+            # Isolate the CWD scan; the native open-file inspection stays real.
+            mock.patch.object(
+                jualm_adapters, "_live_process_snapshot_with_status",
+                return_value=(set(), "fixture idle\n", True),
+            ),
+            mock.patch.object(
+                jualm_adapters, "_cache_open_file_blocker",
+                wraps=jualm_adapters._cache_open_file_blocker,
+            ) as open_files,
+            mock.patch.object(
+                jualm_adapters, "_safe_remove_directory_tree",
+                side_effect=AssertionError("an open cache file must not be removed"),
+            ) as remove,
+        ):
             result = jualm_adapters.BuildCacheAdapter.collect_cache(cache, stale_hours=24.0, broker=self.broker)
+            open_files.assert_called_once_with(cache)
+            remove.assert_not_called()
         self.assertEqual(result["status"], "KEEP_CACHE_IN_USE_OR_UNVERIFIED", result)
         self.assertEqual(result["reason"], "cache_has_open_files")
-        self.assertTrue(os.path.isfile(cfile))
+        self.assertEqual(result["actual_outcome"], "RETAINED")
+        self.assertEqual(result["allocated_bytes_removed"], 0)
+        self.assertEqual(Path(cfile).read_bytes(), b"b" * 16384)
 
     def test_cache_cleanup_retains_file_modified_after_recency_scan(self) -> None:
         proj, cache, cfile = self._make_cold_project_cache()
@@ -808,40 +849,92 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(cfile))
 
     def test_cache_cleanup_retains_parent_of_unknown_child_operation(self) -> None:
-        project = Path(self.root, "vite-project")
-        parent = project / "node_modules"
+        project, parent_path, parent_file = self._make_cold_project_cache()
+        parent = Path(parent_path)
         child = parent / ".vite"
-        child.mkdir(parents=True)
-        (project / "package.json").write_text("{}", encoding="utf-8")
-        (project / "package-lock.json").write_text("{}", encoding="utf-8")
+        child.mkdir()
+        marker = parent / "package.json"
+        marker.write_text("{}", encoding="utf-8")
         content = child / "cache.bin"
         content.write_bytes(b"fixture")
-        for path in (content, child, parent):
+        # Both cache levels are dedicated managed scratch. Every member,
+        # including the nested project's reproducible marker, has a real proof.
+        for name, path in (("marker", marker), ("child", content)):
+            _age_path(str(path), 240.0)
+            registered = self.broker.publish_event(
+                event_type="register", event_id=f"overlap-register-{name}",
+                producer_id="cache-producer", task_id="cache-task",
+                session_id="cache-session", provider="aps", path=str(path),
+                role="derived", regeneration_ref="fixture-build:nested-cache",
+            )
+            for event_type in ("seal", "checkpoint_verified"):
+                self.broker.publish_event(
+                    event_type=event_type, event_id=f"overlap-{event_type}-{name}",
+                    producer_id="cache-producer", task_id="cache-task",
+                    session_id="cache-session", provider="aps",
+                    artifact_id=registered["artifact_id"], stage="cache-overlap-fixture",
+                )
+        for path in (child, parent):
             _age_path(str(path), 240.0)
         self.ctrl.set_category_policy(
-            "build_caches", mode="auto_eligible", collection_mode="permanent_delete", allowed_roots=[str(project)],
+            "build_caches", mode="auto_eligible", collection_mode="permanent_delete", allowed_roots=[project],
         )
         adapter = jualm_adapters.BuildCacheAdapter
 
-        with mock.patch.object(jualm_adapters, "_safe_remove_directory_tree", side_effect=OSError("fixture interrupted removal")) as remove:
+        with (
+            mock.patch.object(
+                jualm_adapters, "_safe_remove_directory_tree",
+                side_effect=OSError("fixture interrupted removal"),
+            ) as remove,
+            mock.patch.object(
+                jualm_adapters, "_live_process_snapshot_with_status",
+                return_value=(set(), "fixture idle\n", True),
+            ),
+            mock.patch.object(jualm_adapters, "_cache_open_file_blocker", return_value=None),
+        ):
+            candidate = adapter.collect_cache(str(parent), stale_hours=24.0, broker=self.broker, dry_run=True)
+            self.assertEqual(candidate["status"], "DRY_RUN_ELIGIBLE", candidate)
             unknown = adapter.collect_cache(str(child), stale_hours=24.0, broker=self.broker)
             self.assertEqual(unknown["actual_outcome"], "UNKNOWN_EFFECT", unknown)
             held = adapter.collect_cache(str(parent), stale_hours=24.0, broker=self.broker)
             self.assertEqual(held["status"], "KEEP_CACHE_UNKNOWN_PRIOR_EFFECT", held)
             self.assertEqual(held["operation_id"], unknown["operation_id"])
+            self.assertEqual(held["actual_outcome"], "RETAINED")
+            self.assertEqual(held["allocated_bytes_removed"], 0)
             remove.assert_called_once()
 
-        self.assertTrue(content.is_file())
+        with self.broker._tx() as conn:
+            operation = conn.execute(
+                "SELECT state FROM ops WHERE op_id=?", (unknown["operation_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT 1 FROM receipts WHERE op_id=?", (unknown["operation_id"],),
+            ).fetchone()
+        self.assertEqual(operation["state"], "native_unknown")
+        self.assertIsNone(receipt)
+        self.assertEqual(content.read_bytes(), b"fixture")
+        self.assertEqual(Path(parent_file).read_bytes(), b"b" * 16384)
 
     def test_cache_cleanup_does_not_record_success_when_namespace_sync_fails(self) -> None:
         proj, cache, _cfile = self._make_cold_project_cache()
         self.ctrl.set_category_policy(
             "build_caches", mode="auto_eligible", collection_mode="permanent_delete", allowed_roots=[proj],
         )
-        with mock.patch.object(executor_platform, "sync_directory", side_effect=OSError("fixture namespace sync failed")):
+        with (
+            mock.patch.object(
+                jualm_adapters, "_live_process_snapshot_with_status",
+                return_value=(set(), "fixture idle\n", True),
+            ),
+            mock.patch.object(
+                executor_platform, "sync_directory",
+                side_effect=OSError("fixture namespace sync failed"),
+            ) as sync,
+        ):
             result = jualm_adapters.BuildCacheAdapter.collect_cache(cache, stale_hours=24.0, broker=self.broker)
+            sync.assert_called()
 
         self.assertEqual(result["actual_outcome"], "UNKNOWN_EFFECT", result)
+        self.assertEqual(result["allocated_bytes_removed"], 0)
         with self.broker._tx() as conn:
             operation = conn.execute("SELECT state FROM ops WHERE op_id=?", (result["operation_id"],)).fetchone()
             receipt = conn.execute("SELECT 1 FROM receipts WHERE op_id=?", (result["operation_id"],)).fetchone()
@@ -1132,18 +1225,24 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
         paused_res = self.enroll.collect_enrolled_file(enr["enrollment_id"], expected_policy_rev=3)
         self.assertEqual(paused_res["status"], "SKIPPED_GLOBAL_PAUSED")
 
-        # Live pause mid-collection fails closed at pre-unlink gate (SKIPPED_PAUSED_PRE_UNLINK) without corrupting state
+        # A pause after the initial check is caught by the earlier category
+        # fence, before recovery creation or the COLLECTING transition.
         self.broker.set_pause(False)
-        with mock.patch.object(self.broker, "_get_policy", wraps=self.broker._get_policy) as gp_spy:
-            calls = {"n": 0}
-            def _flip_pause(conn, key):
-                val = jualm.JualmBroker._get_policy(self.broker, conn, key)
-                if key == "global_pause":
-                    calls["n"] += 1
-                    if calls["n"] >= 2:
-                        return {"paused": True}
-                return val
-            gp_spy.side_effect = _flip_pause
+        with self.broker._tx() as conn:
+            before_enrollment = dict(conn.execute(
+                "SELECT * FROM enrollment_records WHERE enrollment_id=?", (enr["enrollment_id"],),
+            ).fetchone())
+            before_counts = tuple(
+                conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in ("ops", "receipts", "recovery_records")
+            )
+        category_gate = self.broker._v2_collection_denial
+
+        def pause_at_category_fence(conn, target_path, **kwargs):
+            self.broker._set_policy(conn, "global_pause", {"paused": True})
+            return category_gate(conn, target_path, **kwargs)
+
+        with mock.patch.object(self.broker, "_v2_collection_denial", side_effect=pause_at_category_fence) as gate:
             mid_paused = self.enroll.collect_enrolled_file(
                 enr["enrollment_id"],
                 recovery_dir=os.path.join(self.root, "rec_p24"),
@@ -1151,24 +1250,51 @@ class JualmPsiAcceptanceTests(unittest.TestCase):
                 min_recovery_headroom_bytes=0,
                 expected_policy_rev=3,
             )
-        self.assertEqual(mid_paused["status"], "SKIPPED_PAUSED_PRE_UNLINK")
+            gate.assert_called_once()
+        self.assertEqual(mid_paused["status"], "KEEP_CATEGORY_POLICY")
+        self.assertEqual(mid_paused["reason"], "global_paused")
+        self.assertEqual(mid_paused["action_mode"], "NONE")
         self.assertEqual(mid_paused["actual_outcome"], "RETAINED")
-        self.assertTrue(os.path.exists(dup))
+        self.assertEqual(mid_paused["removed_bytes"], 0)
+        self.assertEqual(Path(dup).read_bytes(), data)
+        with self.broker._tx() as conn:
+            after_enrollment = dict(conn.execute(
+                "SELECT * FROM enrollment_records WHERE enrollment_id=?", (enr["enrollment_id"],),
+            ).fetchone())
+            after_counts = tuple(
+                conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in ("ops", "receipts", "recovery_records")
+            )
+        self.assertEqual(after_enrollment["state"], "VERIFIED_ELIGIBLE")
+        self.assertEqual(after_enrollment, before_enrollment)
+        self.assertEqual(after_counts, before_counts)
+        self.broker.set_pause(False)
 
-        # Controller cycle respects live pause right before mutation as well
-        with mock.patch.object(self.broker, "_get_policy", wraps=self.broker._get_policy) as gp_spy2:
-            calls2 = {"n": 0}
-            def _flip_ctrl_pause(conn, key):
-                val = jualm.JualmBroker._get_policy(self.broker, conn, key)
-                if key == "global_pause":
-                    calls2["n"] += 1
-                    if calls2["n"] >= 3:
-                        return {"paused": True}
-                return val
-            gp_spy2.side_effect = _flip_ctrl_pause
-            cyc_paused = self.ctrl.run_cycle(execute=True, search_roots=[hist_dir], include_worktrees=False, include_caches=False, include_archives=False, include_docker_cache=False, include_enrolled=True)
-        self.assertEqual(cyc_paused["actions"][0]["status"], "SKIPPED_PAUSED_PRE_UNLINK")
-        self.assertTrue(os.path.exists(dup))
+        # Commit a real pause after the controller snapshot. Its per-action
+        # live fence must retain the enrollment before invoking collection.
+        list_policies = self.ctrl.list_policies
+
+        def snapshot_then_pause():
+            snapshot = list_policies()
+            self.broker.set_pause(True)
+            return snapshot
+
+        with mock.patch.object(self.ctrl, "list_policies", side_effect=snapshot_then_pause):
+            cyc_paused = self.ctrl.run_cycle(
+                execute=True, search_roots=[hist_dir], include_managed_scratch=False,
+                include_worktrees=False, include_caches=False, include_archives=False,
+                include_docker_cache=False, include_duplicates=False, include_enrolled=True,
+            )
+        paused_actions = [
+            action for action in cyc_paused["actions"]
+            if action["adapter"] == "legacy_enrolled" and action["path"] == dup
+        ]
+        self.assertEqual(len(paused_actions), 1, cyc_paused)
+        self.assertEqual(paused_actions[0]["status"], "SKIPPED_PAUSED_PRE_UNLINK")
+        self.assertEqual(paused_actions[0]["actual_outcome"], "RETAINED")
+        self.assertEqual(paused_actions[0]["allocated_bytes_removed"], 0)
+        self.assertEqual(Path(dup).read_bytes(), data)
+        self.broker.set_pause(False)
 
         # Real collection with recovery copy verifies copy BEFORE permanent source unlink
         ok_col = self.enroll.collect_enrolled_file(

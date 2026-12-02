@@ -320,6 +320,61 @@ class LegacyProofSafetyTests(unittest.TestCase):
         self.assertEqual(result["reason"], "active_l1_claim_pre_unlink")
         self.assertTrue(target.exists())
 
+    def test_final_fence_global_pause_preserves_eligibility_and_collects_after_unpause(self):
+        target, kept, rec = self.duplicate("-final-pause")
+        expected_bytes = target.read_bytes()
+        get_policy = self.broker._get_policy
+        paused_states = []
+
+        def pause_when_collecting(conn, key):
+            if key == "global_pause" and not paused_states:
+                row = conn.execute(
+                    "SELECT state FROM enrollment_records WHERE enrollment_id=?",
+                    (rec["enrollment_id"],),
+                ).fetchone()
+                if row is not None and row["state"] == "COLLECTING":
+                    paused_states.append(row["state"])
+                    self.broker._set_policy(conn, "global_pause", {"paused": True})
+            return get_policy(conn, key)
+
+        with mock.patch.object(self.broker, "_get_policy", side_effect=pause_when_collecting):
+            paused = self.enroller.collect_enrolled_file(rec["enrollment_id"])
+        self.assertEqual(paused_states, ["COLLECTING"])
+        self.assertEqual(paused["status"], "SKIPPED_PAUSED_PRE_UNLINK", paused)
+        self.assertEqual(paused["reason"], "paused_global_pre_unlink")
+        self.assertEqual(paused["action_mode"], "NONE")
+        self.assertEqual(paused["actual_outcome"], "RETAINED")
+        self.assertEqual(paused["removed_bytes"], 0)
+        self.assertEqual(target.read_bytes(), expected_bytes)
+        self.assertEqual(kept.read_bytes(), expected_bytes)
+        with self.broker._tx() as conn:
+            self.assertTrue(self.broker._get_policy(conn, "global_pause")["paused"])
+            row = conn.execute(
+                "SELECT state, keep_reason FROM enrollment_records WHERE enrollment_id=?",
+                (rec["enrollment_id"],),
+            ).fetchone()
+            self.assertEqual(tuple(row), ("VERIFIED_ELIGIBLE", ""))
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM ops WHERE artifact_id=?", (rec["enrollment_id"],),
+            ).fetchone()[0], 0)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM receipts WHERE task_id=?", (rec["enrollment_id"],),
+            ).fetchone()[0], 0)
+
+        self.broker.set_pause(False)
+        collected = self.enroller.collect_enrolled_file(rec["enrollment_id"])
+        self.assertEqual(collected["status"], "COLLECTED", collected)
+        self.assertEqual(collected["actual_outcome"], "PERMANENTLY_DELETED")
+        self.assertFalse(target.exists())
+        self.assertEqual(kept.read_bytes(), expected_bytes)
+        with self.broker._tx() as conn:
+            self.assertEqual(conn.execute(
+                "SELECT state FROM ops WHERE op_id=?", (collected["operation_id"],),
+            ).fetchone()[0], "completed")
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM receipts WHERE op_id=?", (collected["operation_id"],),
+            ).fetchone()[0], 1)
+
     def test_broker_fence_excludes_pause_writer_until_unlink_sync_and_receipt(self):
         target, _, rec = self.duplicate()
         writer_started = threading.Event()

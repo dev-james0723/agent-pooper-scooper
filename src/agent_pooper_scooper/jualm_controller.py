@@ -1249,9 +1249,12 @@ class StorageTargetController:
                     }
                 )
 
-        # 1f. Docker build cache (L5-C)
-        if include_docker_cache and _is_cat_allowed("docker_build_cache", ""):
-            cd_res = jualm_adapters.ColimaDockerAdapter.inspect()
+        # 1f. Docker build cache (L5-C): audit the explicitly scoped local
+        # Colima home. These observations never grant a prune operation.
+        docker_home = os.path.normpath(os.path.abspath(os.path.expanduser("~")))
+        docker_scope = os.path.join(docker_home, ".colima")
+        if include_docker_cache and _is_cat_allowed("docker_build_cache", docker_scope):
+            cd_res = jualm_adapters.ColimaDockerAdapter.inspect(home=docker_home)
             for prof in cd_res["profiles"]:
                 bc_bytes = int(prof.get("docker", {}).get("build_cache_reclaimable_bytes", 0))
                 if bc_bytes > 0:
@@ -1317,7 +1320,7 @@ class StorageTargetController:
                                     break
                     except OSError:
                         pass
-            if live_paused or not _is_cat_allowed(cat, "" if is_docker else path):
+            if live_paused or not _is_cat_allowed(cat, docker_scope if is_docker else path):
                 actions.append(
                     {
                         "adapter": opp["adapter"],
