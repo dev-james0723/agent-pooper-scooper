@@ -2904,6 +2904,14 @@ class JualmBroker:
             "sample_basenames": sample_basenames,
             "elapsed_ms": elapsed_ms,
         }
+        # Freeze existing metadata, not filesystem observations, in this receipt.
+        from .receipt_service import artifact_snapshot
+        body["artifact_snapshot"] = artifact_snapshot(conn, session_id)
+        body["collection_state"] = {
+            "global_paused": bool(self._get_policy(conn, "global_pause").get("paused", False)),
+            "session_status": sess_row["status"] if sess_row is not None else "fleet",
+            "session_generation": sess_row["generation"] if sess_row is not None else None,
+        }
         formatted = format_gc_receipt(body)
         body["formatted_receipt"] = formatted
         conn.execute(
@@ -2969,7 +2977,17 @@ class JualmBroker:
                     os.unlink(hint)
                 except OSError:
                     pass
-            return items
+        # Lookup prepared output only after the delivery transaction releases.
+        from .receipt_service import prepared_reference
+        for item in items:
+            try:
+                reference = prepared_reference(self.state_dir, item["receipt_id"], item["receipt"])
+            except Exception:
+                reference = None  # Reporting failure must preserve the delivered raw receipt.
+            if reference:
+                item["visual_reference"] = reference
+                item["visual_message"] = "🧹 GC 視覺收據 · " + item["receipt_id"] + "\n" + reference
+        return items
 
     def restore_quarantined(self, artifact_id: str) -> dict:
         """Collision-safe verified restore of a same-volume quarantined artifact."""
@@ -3579,12 +3597,14 @@ class JualmBroker:
                             pass
 
             sweeps = 0
+            receipt_ids = []
             seen_sweeps = set()
             for sid, trig in sessions_to_sweep:
                 if (sid, trig) in seen_sweeps:
                     continue
                 seen_sweeps.add((sid, trig))
-                self.sweep(trigger=trig, session_id=sid)
+                sweep_result = self.sweep(trigger=trig, session_id=sid)
+                receipt_ids.append(sweep_result["receipt_id"])
                 sweeps += 1
 
             worktree_retirements = [
@@ -3596,7 +3616,7 @@ class JualmBroker:
                 }
                 for worktree_id in sorted(worktrees_needing_evidence)
             ]
-            return {"processed_events": processed, "sweeps": sweeps, "worktree_retirements": worktree_retirements}
+            return {"processed_events": processed, "sweeps": sweeps, "worktree_retirements": worktree_retirements, "receipt_ids": receipt_ids}
         finally:
             try:
                 fcntl.flock(lfd, fcntl.LOCK_UN)

@@ -73,6 +73,16 @@ def _run(args) -> int:
             )
 
         state_dir = getattr(args, "state_dir", None) or getattr(args, "parent_state_dir", None)
+        if act == "visual-report":
+            from .receipt_service import generate_report
+            try:
+                result = generate_report(state_dir or "", session_id=args.session_id,
+                                         receipt_id=args.receipt_id, input_json=args.input_json,
+                                         output_dir=args.output_dir, png=not args.no_png)
+                _emit(result)
+                return 0 if result.get("status") in ("ready", "partial") else 1
+            except (OSError, ValueError) as exc:
+                return _emit({"status": "error", "error": type(exc).__name__, "reason": str(exc)[:160]}) or 1
         if not state_dir:
             raise jualm.JualmError("state_dir_required")
         broker = jualm.JualmBroker.initialize(state_dir)
@@ -137,20 +147,20 @@ def _run(args) -> int:
                 )
             )
         if act == "sweep":
-            return _emit(
-                broker.sweep(
-                    trigger=args.trigger,
-                    session_id=args.session_id,
-                    mode=args.mode,
-                    max_objects=args.max_objects,
-                    max_bytes=args.max_bytes,
-                    max_seconds=args.max_seconds,
-                )
-            )
+            result = broker.sweep(trigger=args.trigger, session_id=args.session_id, mode=args.mode,
+                                  max_objects=args.max_objects, max_bytes=args.max_bytes,
+                                  max_seconds=args.max_seconds)
+            from .receipt_service import prepare_reports
+            result["visual_reports"] = prepare_reports(state_dir, [result["receipt_id"]])
+            return _emit(result)
         if act == "reconcile":
             return _emit(broker.reconcile_incomplete_ops())
         if act == "drain-queue":
-            return _emit(broker.drain_event_queue())
+            result = broker.drain_event_queue()
+            from .receipt_service import prepare_reports
+            result["visual_reports"] = prepare_reports(state_dir, result.get("receipt_ids", []),
+                                                       getattr(args, "visual_session_id", None))
+            return _emit(result)
         if act == "wrap":
             from . import agent_hook
             argv = list(args.command_argv)
@@ -497,7 +507,16 @@ def add_commands(commands) -> None:
     sw.add_argument("--max-seconds", type=float, default=jualm.PILOT_MAX_SECONDS)
 
     add_state(sub.add_parser("reconcile", help="reconcile incomplete ops and expired leases"))
-    add_state(sub.add_parser("drain-queue", help="drain queued async hook events and run bounded sweep"))
+    dq = add_state(sub.add_parser("drain-queue", help="drain queued async hook events and run bounded sweep"))
+    dq.add_argument("--visual-session-id", help="prepare a report-only inventory after queue locks release")
+
+    vr = add_state(sub.add_parser("visual-report", help="render a read-only visual receipt; never collect or initialize state"))
+    source = vr.add_mutually_exclusive_group(required=True)
+    source.add_argument("--session-id")
+    source.add_argument("--receipt-id")
+    source.add_argument("--input-json")
+    vr.add_argument("--output-dir", help="dedicated report output directory")
+    vr.add_argument("--no-png", action="store_true", help="generate SVG/HTML/JSON without native conversion")
 
     wr = add_state(sub.add_parser("wrap", help="run command inside JUALM managed scratch wrapper"))
     wr.add_argument("--provider", choices=jualm.PROVIDERS, required=True)

@@ -36,7 +36,10 @@ JUALM_GUIDE_TEMPLATE = (
     "honor runtime and root pauses. Startup guidance is not proof of allocation or cleanup. "
     "Avoid redundant files, reuse canonical deliverables, write disposable outputs into allocated scratch/disposable or register via "
     "'$HOME/.local/bin/aps jualm event --state-dir \"$HOME/.local/share/agent-pooper-scooper/jualm\"', "
-    "seal after write closes, verify checkpoints, and relay any emitted '🧹 GC Receipt' in this originating chat without inventing counts."
+    "seal after write closes, verify checkpoints, and relay any emitted '🧹 GC Receipt' in this originating chat without inventing counts. "
+    "Before the final response, run 'aps jualm visual-report --state-dir <existing-state-dir> --session-id <actual-session-id>' "
+    "and display the returned PNG/SVG using the client's image tool, with the HTML file list link. "
+    "A report-only inventory does not run cleanup; registration does not prove creation. Keep raw text if rendering is unavailable."
 )
 
 
@@ -103,10 +106,13 @@ def _safe_session_id(raw_value: object, provider: str) -> str:
     return f"{provider}-anon"
 
 
-def _spawn_detached_drain(state_dir: str) -> None:
+def _spawn_detached_drain(state_dir: str, visual_session_id: str | None = None) -> None:
+    argv = [sys.executable, "-I", "-B", "-m", "agent_pooper_scooper", "jualm", "drain-queue", f"--state-dir={state_dir}"]
+    if visual_session_id:
+        argv.extend(["--visual-session-id", visual_session_id])
     try:
         subprocess.Popen(
-            [sys.executable, "-I", "-B", "-m", "agent_pooper_scooper", "jualm", "drain-queue", f"--state-dir={state_dir}"],
+            argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -169,7 +175,7 @@ def handle_hook_event(
             return []
         try:
             pending = broker.drain_outbox(session_id=session_id, mark_delivered=True)
-            return [item["formatted_text"] for item in pending]
+            return [item.get("visual_message") or item["formatted_text"] for item in pending]
         except Exception:
             return []
 
@@ -273,7 +279,10 @@ def handle_hook_event(
         }
     )
     if spawn_background:
-        _spawn_detached_drain(state_dir)
+        if mapped_kind in ("stop", "subagent_stop", "session_end"):
+            _spawn_detached_drain(state_dir, session_id)
+        else:
+            _spawn_detached_drain(state_dir)
 
     if provider == "antigravity":
         return {"decision": "allow"} if event_name == "Stop" else {}
@@ -340,6 +349,8 @@ def run_wrapped_command(
         }
     )
     drain = broker.drain_event_queue()
+    from .receipt_service import prepare_reports
+    drain["visual_reports"] = prepare_reports(state_dir, drain.get("receipt_ids", []), session_id)
     receipts = broker.drain_outbox(session_id=session_id, mark_delivered=True)
     return {
         "exit_code": int(proc.returncode),
