@@ -69,6 +69,33 @@ class AuthorityTests(unittest.TestCase):
             authority.ManagedAuthority.create(self.path)
         self.assertEqual(before, sorted(self.path.rglob("*")))
 
+    def test_registry_bootstrap_has_no_committed_schema_without_initial_state(self):
+        sqlite = authority.sqlite3
+        connect = sqlite.connect
+        destination = self.path.with_name("failed-bootstrap")
+
+        class FailInitialState(sqlite.Connection):
+            def execute(self, statement, parameters=()):
+                if statement == "INSERT INTO state VALUES(1,?)":
+                    raise sqlite.OperationalError("initial state fixture failure")
+                return super().execute(statement, parameters)
+
+        def failing_connect(*args, **kwargs):
+            return connect(*args, factory=FailInitialState, **kwargs)
+
+        with mock.patch.object(sqlite, "connect", side_effect=failing_connect):
+            with self.assertRaisesRegex(sqlite.OperationalError, "initial state fixture failure"):
+                authority.ManagedAuthority.create(destination)
+
+        database = destination / "control" / "registry.sqlite3"
+        conn = connect(database.as_uri() + "?mode=ro", uri=True)
+        try:
+            self.assertEqual(conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [])
+        finally:
+            conn.close()
+        with self.assertRaises(authority.AuthorityError):
+            authority.ManagedAuthority.create(destination)
+
     def test_producer_bytes_not_paths_and_terminal_revokes_generation(self):
         artifact = self.call("write", data=b"private fixture", artifact_class="temp", disposable=True)
         self.assertNotIn("/", artifact)

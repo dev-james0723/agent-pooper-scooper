@@ -47,7 +47,7 @@ class JualmHooksAndAdaptersTests(unittest.TestCase):
             spawn_background=False,
         )
         ctx = start_out["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("JUALM v1.0", ctx)
+        self.assertIn("JUALM 2.0", ctx)
         sess = self.broker.get_session("claude-sess-1")
         self.assertEqual(sess["generation"], 1)
         scratch_dir = Path(sess["scratch_dir"])
@@ -311,6 +311,18 @@ class JualmHooksAndAdaptersTests(unittest.TestCase):
             spawn_background=False,
         )
         self.assertEqual(ag_stop, {"decision": "allow"})
+        self.broker.drain_event_queue()
+        self.assertEqual(self.broker.get_session("ag-live-conv-01")["status"], "active")
+        ag_stop_idle = agent_hook.handle_hook_event(
+            {"conversationId": "ag-live-conv-01", "hookEventName": "Stop", "fullyIdle": True},
+            provider="antigravity",
+            state_dir=str(self.state_dir),
+            event_override="Stop",
+            spawn_background=False,
+        )
+        self.assertEqual(ag_stop_idle, {"decision": "allow"})
+        self.broker.drain_event_queue()
+        self.assertEqual(self.broker.get_session("ag-live-conv-01")["status"], "stopped_checkpoint")
 
     def test_cas_hook_installer_upgrades_legacy_aps_and_preserves_unrelated_hooks(self):
         # Seed Claude settings with an unrelated hook AND a legacy 0.2.0a1 APS SessionStart hook

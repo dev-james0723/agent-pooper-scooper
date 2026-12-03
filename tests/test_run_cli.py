@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import sys
 import subprocess
 import tempfile
@@ -63,19 +64,47 @@ class RunCliTests(unittest.TestCase):
         # Real nested CLI processes; deliberately never drain the selected pipe
         # until wait() confirms exit. This reproduces sink backpressure, including
         # contention with the final summary when the selected pipe is stderr.
+        # Interpreter/store setup precedes the command deadline. A separate pipe
+        # announces entry to capture so slow setup cannot consume its exit budget.
         source_root = str(Path(__file__).resolve().parents[1] / "src")
-        for selected, descriptor in (("stdout", 1), ("stderr", 2)):
-            with self.subTest(stream=selected):
-                destination = self.run_dir.parent / ("blocked-" + selected)
-                command = [sys.executable, "-m", "agent_pooper_scooper", "run",
+        bootstrap = """
+import os, sys, time
+from agent_pooper_scooper import cli, runner
+
+ready_fd, setup_delay = int(sys.argv[1]), float(sys.argv[2])
+sys.argv = ["aps", *sys.argv[3:]]
+capture = runner._capture
+def ready_capture(*args, **kwargs):
+    time.sleep(setup_delay)
+    os.write(ready_fd, b"R")
+    os.close(ready_fd)
+    return capture(*args, **kwargs)
+runner._capture = ready_capture
+raise SystemExit(cli.main())
+"""
+        cases = (("stdout", 1, 0), ("stderr", 2, 0), ("stderr", 2, 4.1))
+        for selected, descriptor, setup_delay in cases:
+            with self.subTest(stream=selected, setup_delay=setup_delay):
+                destination = self.run_dir.parent / ("blocked-" + selected + "-" + str(setup_delay))
+                ready_read, ready_write = os.pipe()
+                command = [sys.executable, "-c", bootstrap, str(ready_write), str(setup_delay), "run",
                            "--run-dir", str(destination), "--timeout", "0.2", "--clean-success", "--",
                            sys.executable, "-c", f"import os; os.write({descriptor}, b'x' * (512 * 1024))"]
                 environment = dict(os.environ, PYTHONPATH=source_root)
-                before = time.monotonic()
-                process = subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL,
-                                           stdout=subprocess.PIPE if selected == "stdout" else subprocess.DEVNULL,
-                                           stderr=subprocess.PIPE if selected == "stderr" else subprocess.DEVNULL)
+                process = None
                 try:
+                    try:
+                        process = subprocess.Popen(
+                            command, env=environment, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE if selected == "stdout" else subprocess.DEVNULL,
+                            stderr=subprocess.PIPE if selected == "stderr" else subprocess.DEVNULL,
+                            pass_fds=(ready_write,))
+                    finally:
+                        os.close(ready_write)
+                    ready, _, _ = select.select([ready_read], [], [], 10)
+                    self.assertTrue(ready, "CLI setup did not reach command capture")
+                    self.assertEqual(os.read(ready_read, 1), b"R", "CLI exited before command capture")
+                    before = time.monotonic()
                     code = process.wait(timeout=4)
                     elapsed = time.monotonic() - before
                     self.assertEqual(code, 124)
@@ -89,12 +118,14 @@ class RunCliTests(unittest.TestCase):
                     self.assertGreater(sum(p.stat().st_size for p in blobs), 0)
                     self.assertEqual(sum(p.stat().st_size for p in blobs), receipt["capture"]["stored_bytes"])
                 finally:
-                    if process.poll() is None:
-                        process.kill()
-                        process.wait(timeout=2)
-                    for pipe in (process.stdout, process.stderr):
-                        if pipe is not None:
-                            pipe.close()
+                    os.close(ready_read)
+                    if process is not None:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(timeout=2)
+                        for pipe in (process.stdout, process.stderr):
+                            if pipe is not None:
+                                pipe.close()
 
 
 if __name__ == "__main__":
