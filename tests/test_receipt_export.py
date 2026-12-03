@@ -343,6 +343,65 @@ class ReceiptExportTests(unittest.TestCase):
         self.assertEqual(len(stages), 1)
         self.assertTrue((stages[0] / "receipt.json").is_file())
 
+    def test_raster_padding_preserves_source_bounds_and_binding(self):
+        for width, height in ((1100, 973), (973, 1100)):
+            source = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">'
+                      f'<rect width="{width}" height="{height}" fill="#F3F6FB"/><text x="{width - 20}" y="{height - 20}">edge</text></svg>').encode()
+            raster, metadata = export._square_canvas(source)
+            tree = export.ET.fromstring(raster)
+            self.assertEqual(tree.get("viewBox"), "0 0 1100 1100")
+            self.assertEqual(tree.get("width"), tree.get("height"))
+            self.assertEqual(metadata["source_viewbox"], [0, 0, width, height])
+            self.assertEqual(metadata["source_svg_sha256"], hashlib.sha256(source).hexdigest())
+            edge = tree.find("{http://www.w3.org/2000/svg}text")
+            self.assertEqual((edge.get("x"), edge.get("y"), edge.text), (str(width - 20), str(height - 20), "edge"))
+        with self.assertRaises(export.ExportError):
+            export._square_canvas(b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 NaN 900"/>')
+
+    def test_previous_export_revision_is_not_advertised(self):
+        self.run_export(png=False)
+        with patch.object(export, "EXPORT_VERSION", "next-fixed-raster-version"):
+            checked = export.verify_visual_receipt(fixture(), str(self.root))
+        self.assertEqual(checked["errors"], ["renderer_revision_conflict"])
+        self.assertEqual(checked["paths"], {})
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.path.isfile("/usr/bin/qlmanage") and os.path.isfile("/usr/bin/sips"), "native raster canvas test requires macOS")
+    def test_native_png_preserves_all_four_source_canvas_corners(self):
+        stage = self.base / "native-canvas"
+        stage.mkdir(mode=0o700)
+        source = (b'<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="973" viewBox="0 0 1100 973">'
+                  b'<rect width="1100" height="973" fill="#ffffff"/>'
+                  b'<rect x="10" y="10" width="20" height="20" fill="#ff0000"/>'
+                  b'<rect x="1070" y="10" width="20" height="20" fill="#00ff00"/>'
+                  b'<rect x="10" y="943" width="20" height="20" fill="#0000ff"/>'
+                  b'<rect x="1070" y="943" width="20" height="20" fill="#ff00ff"/></svg>')
+        (stage / "receipt.svg").write_bytes(source)
+        result = export._convert_png(str(stage))
+        self.assertEqual(result["status"], "converted", result)
+        raster = stage / "receipt.svg.png"
+        bitmap = stage / "canvas.bmp"
+        subprocess.run(["/usr/bin/sips", "-s", "format", "bmp", "-Z", "1100", str(raster), "--out", str(bitmap)],
+                       capture_output=True, timeout=10, check=True)
+        bmp = bitmap.read_bytes()
+        self.assertEqual(bmp[:2], b"BM")
+        offset = struct.unpack_from("<I", bmp, 10)[0]
+        width, height = struct.unpack_from("<ii", bmp, 18)
+        bits = struct.unpack_from("<H", bmp, 28)[0]
+        self.assertEqual((width, abs(height)), (1100, 1100))
+        self.assertIn(bits, (24, 32))
+        stride = ((width * bits + 31) // 32) * 4
+        def pixel(x, y):
+            row = height - 1 - y if height > 0 else y
+            position = offset + row * stride + x * (bits // 8)
+            b, g, r = bmp[position:position + 3]
+            return r, g, b
+        for x, y, color in [(20, 20, (255, 0, 0)), (1080, 20, (0, 255, 0)),
+                            (20, 953, (0, 0, 255)), (1080, 953, (255, 0, 255))]:
+            with self.subTest(x=x, y=y):
+                actual = pixel(x, y)
+                self.assertTrue(all(abs(a - b) <= 15 for a, b in zip(actual, color)), (actual, color))
+        self.assertEqual((stage / "receipt.svg").read_bytes(), source)
+
     def test_svg_external_content_rejected_and_internal_paint_allowed(self):
         for svg in (b'<svg xmlns="http://www.w3.org/2000/svg"><script/></svg>',
                     b'<svg xmlns="http://www.w3.org/2000/svg"><image href="file:///private"/></svg>',

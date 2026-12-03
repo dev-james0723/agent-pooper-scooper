@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -19,7 +20,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 
-EXPORT_VERSION = "1.0.0"
+EXPORT_VERSION = "1.0.1"
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 12 * 1024 * 1024
 MAX_BUNDLE_BYTES = 24 * 1024 * 1024
@@ -33,7 +34,7 @@ OWNER = "jualm.visual-receipt-root.v1"
 MANIFEST_SCHEMA = "jualm.visual-receipt-manifest.v1"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _DIRECTORY = getattr(os, "O_DIRECTORY", 0)
-_FILES = frozenset({"receipt.json", "receipt.svg", "receipt-dark.svg", "index.html", "receipt.png", "receipt.svg.png"})
+_FILES = frozenset({"receipt.json", "receipt.svg", "receipt-dark.svg", "index.html", "receipt.png", "receipt.svg.png", "raster-input.svg", "raster-input.svg.png"})
 
 
 class ExportError(ValueError):
@@ -316,20 +317,71 @@ def _render_files(receipt: dict, raw: bytes) -> dict[str, bytes]:
     return files
 
 
+def _square_canvas(data: bytes) -> tuple[bytes, dict]:
+    """Pad only the native raster input; Quick Look otherwise crops wide SVGs.
+
+    Quick Look uses a square thumbnail viewport. Equal intrinsic dimensions and
+    a square viewBox preserve every source coordinate without scaling to cover.
+    The original semantic SVG is never changed.
+    """
+    _check_svg(data)
+    tree = ET.fromstring(data)
+    try:
+        values = [float(v) for v in tree.attrib["viewBox"].replace(",", " ").split()]
+    except (KeyError, ValueError):
+        raise ExportError("svg_canvas_geometry_missing") from None
+    if len(values) != 4 or not all(math.isfinite(v) and abs(v) <= 8192 for v in values):
+        raise ExportError("svg_canvas_geometry_invalid")
+    x, y, width, height = values
+    if width <= 0 or height <= 0:
+        raise ExportError("svg_canvas_geometry_invalid")
+    side = max(width, height)
+    ns = "{http://www.w3.org/2000/svg}"
+    background = "#ffffff"
+    for child in tree:
+        if child.tag == ns + "rect" and re.fullmatch(r"#[A-Fa-f0-9]{6}", child.get("fill", "")):
+            background = child.get("fill")
+            break
+    tree.set("width", f"{side:g}")
+    tree.set("height", f"{side:g}")
+    tree.set("viewBox", f"{x:g} {y:g} {side:g} {side:g}")
+    tree.set("preserveAspectRatio", "xMinYMin meet")
+    tree.insert(0, ET.Element(ns + "rect", {"x": f"{x:g}", "y": f"{y:g}",
+                                         "width": f"{side:g}", "height": f"{side:g}", "fill": background}))
+    ET.register_namespace("", ns[1:-1])
+    encoded = ET.tostring(tree, encoding="utf-8")
+    if len(encoded) > MAX_FILE_BYTES:
+        raise ExportError("raster_input_size_limit")
+    return encoded, {"canvas_mode": "square_padding_v1", "source_viewbox": values,
+                     "raster_viewbox": [x, y, side, side], "source_svg_sha256": _digest(data)}
+
+
 def _convert_png(stage: str) -> dict:
     executable = "/usr/bin/qlmanage"
     if sys.platform != "darwin" or not os.path.isfile(executable):
         return {"status": "unavailable", "engine": "qlmanage", "reason": "native_converter_unavailable"}
+    stagefd = None
+    geometry = {}
     try:
-        run = subprocess.run([executable, "-t", "-s", "1440", "-o", stage, os.path.join(stage, "receipt.svg")],
+        stagefd = os.open(stage, os.O_RDONLY | _DIRECTORY | _NOFOLLOW)
+        raster, geometry = _square_canvas(_read(stagefd, "receipt.svg"))
+        _write(stagefd, "raster-input.svg", raster)
+        run = subprocess.run([executable, "-t", "-s", "1440", "-o", stage, os.path.join(stage, "raster-input.svg")],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              timeout=10, check=False)
+        if run.returncode == 0:
+            # Destination is inside our fresh private stage. Opaque native
+            # output is subsequently checked as a bounded regular PNG file.
+            os.rename("raster-input.svg.png", "receipt.svg.png", src_dir_fd=stagefd, dst_dir_fd=stagefd)
         return {"status": "converted" if run.returncode == 0 else "failed", "engine": "qlmanage",
-                "reason": "native_converter_exit_" + str(run.returncode)}
+                "reason": "native_converter_exit_" + str(run.returncode), **geometry}
     except subprocess.TimeoutExpired:
-        return {"status": "failed", "engine": "qlmanage", "reason": "native_converter_timeout"}
-    except OSError:
-        return {"status": "failed", "engine": "qlmanage", "reason": "native_converter_failed"}
+        return {"status": "failed", "engine": "qlmanage", "reason": "native_converter_timeout", **geometry}
+    except (OSError, ExportError, ET.ParseError):
+        return {"status": "failed", "engine": "qlmanage", "reason": "native_converter_failed", **geometry}
+    finally:
+        if stagefd is not None:
+            os.close(stagefd)
 
 
 def _paths(root: str, rid: str, names: dict) -> dict:
@@ -426,7 +478,7 @@ def export_visual_receipt(receipt: dict, output_dir: str, *, png: bool = True) -
             return existing
         used, count = _usage(rootfd)
         # Reserve worst-case converter and manifest bytes before publishing.
-        required = sum(map(len, files.values())) + (MAX_FILE_BYTES if png else 0) + 16384
+        required = sum(map(len, files.values())) + (2 * MAX_FILE_BYTES if png else 0) + 16384
         if count >= MAX_BUNDLES or used + required > MAX_ROOT_BYTES:
             raise ExportError("visual_report_quota_reached")
         stage_name = ".stage-" + rid + "-" + uuid.uuid4().hex
@@ -440,8 +492,10 @@ def export_visual_receipt(receipt: dict, output_dir: str, *, png: bool = True) -
             try:
                 picture = _read(stagefd, "receipt.svg.png")
                 width, height = _png_dimensions(picture)
+                if converter.get("canvas_mode") == "square_padding_v1" and width != height:
+                    raise ExportError("native_canvas_mismatch")
                 os.rename("receipt.svg.png", "receipt.png", src_dir_fd=stagefd, dst_dir_fd=stagefd)
-                converter = {"status": "ready", "engine": "qlmanage", "width": width, "height": height}
+                converter = {**converter, "status": "ready", "engine": "qlmanage", "width": width, "height": height}
             except (OSError, ExportError):
                 converter = {"status": "failed", "engine": "qlmanage", "reason": "png_verification_failed"}
         file_hashes = {}

@@ -443,7 +443,7 @@ def _sanitize_receipt_item(raw: object) -> str:
 
 def format_gc_receipt(receipt: dict) -> str:
     """Format Traditional Chinese / Cantonese same-thread GC receipt per inflight-artifact-gc contract."""
-    status = receipt["status"]
+    status = "PAUSED" if (receipt.get("collection_state") or {}).get("global_paused") is True else receipt["status"]
     agent = _sanitize_receipt_item(receipt.get("producer_id") or receipt.get("provider") or "agent")
     gen = receipt["generated"]
     rem = receipt["verified_removed"]
@@ -467,7 +467,7 @@ def format_gc_receipt(receipt: dict) -> str:
 
     return (
         f"🧹 GC Receipt · {status} | Agent {agent} | skill: inflight-artifact-gc "
-        f"| created: {gen['count']} ({gen_mib:.2f} MiB logical / {gen['allocated_bytes']} B alloc) "
+        f"| registered: {gen['count']} ({gen_mib:.2f} MiB logical / {gen['allocated_bytes']} B alloc; creation unrecorded) "
         f"| verified deleted: {rem['count']} (logical {del_mib:.2f} MiB / {rem['logical_bytes']} B) "
         f"| retained: {ret['count']} ({ret['logical_bytes']} B; {reason_str})"
         f"{unk_suffix} "
