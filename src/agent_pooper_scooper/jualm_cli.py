@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import uuid
 
@@ -81,7 +82,7 @@ def _run(args) -> int:
                                           format=args.format, theme=args.theme)
                 _emit(result)
                 return 0 if result.get("status") == "ready" else 1
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, sqlite3.Error) as exc:
                 return _emit({"status": "error", "error": type(exc).__name__,
                               "reason": "visual_preview_unavailable", "local_files_written": 0}) or 1
         if act == "visual-report":
@@ -93,8 +94,9 @@ def _run(args) -> int:
                                          keep=getattr(args, "keep", False))
                 _emit(result)
                 return 0 if result.get("status") in ("ready", "partial") else 1
-            except (OSError, ValueError) as exc:
-                return _emit({"status": "error", "error": type(exc).__name__, "reason": str(exc)[:160]}) or 1
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                return _emit({"status": "error", "error": type(exc).__name__,
+                              "reason": "visual_report_unavailable"}) or 1
         if not state_dir:
             raise jualm.JualmError("state_dir_required")
         broker = jualm.JualmBroker.initialize(state_dir)

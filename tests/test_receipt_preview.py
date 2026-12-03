@@ -65,6 +65,17 @@ class MemoryPreviewTests(unittest.TestCase):
                                       "image", "retention", "presentation"})
         self.assertEqual(receipt, before)
 
+    def test_non_string_schema_returns_bounded_error_without_io(self):
+        for schema in ([], {}, None, 7, False):
+            receipt = fixture()
+            receipt["schema"] = schema
+            with self.subTest(schema=schema), patch("os.open", side_effect=AssertionError("file access")):
+                result = preview.preview_visual_receipt(receipt)
+            self.assertEqual(result["errors"], ["unsupported_receipt_schema"])
+            self.assertEqual(result["status"], "error")
+            self.assertNotIn("image", result)
+            self.assertEqual(result["presentation"], "not_confirmed")
+
     def test_repeat_is_stable_and_does_not_accumulate_files(self):
         with patch("os.open", side_effect=AssertionError("file access")):
             results = [preview.preview_visual_receipt(fixture()) for _ in range(12)]

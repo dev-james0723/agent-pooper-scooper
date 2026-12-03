@@ -232,6 +232,37 @@ class ReceiptServiceTests(unittest.TestCase):
         self.assertEqual(emit.call_args.args[0]["reason"], "visual_preview_unavailable")
         self.assertFalse(missing.exists())
 
+    def test_cli_corrupt_database_returns_error_without_initialization(self):
+        from argparse import Namespace
+        from agent_pooper_scooper import jualm_cli
+        state = self.base / "corrupt-state"
+        state.mkdir()
+        database = state / "jualm.sqlite3"
+        database.write_bytes(b"not a sqlite database")
+        for action in ("visual-preview", "visual-report"):
+            args = Namespace(jualm_action=action, state_dir=str(state),
+                session_id="s", receipt_id=None, input_json=None, format="svg",
+                theme="light", output_dir=None, no_png=True, keep=False)
+            with mock.patch.object(jualm.JualmBroker, "initialize", side_effect=AssertionError("initialize")), \
+                 mock.patch.object(jualm_cli, "_emit", return_value=0) as emit:
+                self.assertEqual(jualm_cli._run(args), 1)
+            result = emit.call_args.args[0]
+            self.assertEqual(result["status"], "error")
+            self.assertEqual(result["error"], "DatabaseError")
+            self.assertNotIn("image", result)
+            self.assertEqual(database.read_bytes(), b"not a sqlite database")
+            self.assertEqual({p.name for p in state.iterdir()}, {"jualm.sqlite3"})
+
+    def test_cli_locked_database_returns_fixed_preview_error(self):
+        from argparse import Namespace
+        from agent_pooper_scooper import jualm_cli
+        args = Namespace(jualm_action="visual-preview", state_dir=str(self.state),
+            session_id="s", receipt_id=None, input_json=None, format="svg", theme="light")
+        with mock.patch.object(service, "generate_preview", side_effect=sqlite3.OperationalError("database is locked")), \
+             mock.patch.object(jualm_cli, "_emit", return_value=0) as emit:
+            self.assertEqual(jualm_cli._run(args), 1)
+        self.assertEqual(emit.call_args.args[0]["reason"], "visual_preview_unavailable")
+
     def test_cli_preview_and_legacy_default_return_bytes_without_archive(self):
         from argparse import Namespace
         from agent_pooper_scooper import jualm_cli

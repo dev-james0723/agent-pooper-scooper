@@ -178,6 +178,8 @@ def preview_visual_receipt(receipt: dict, *, format: str = "svg", theme: str = "
         return dict(result, errors=["unsupported_preview_format"])
     if theme not in ("light", "dark"):
         return dict(result, errors=["invalid_preview_theme"])
+    if isinstance(receipt, dict) and not isinstance(receipt.get("schema"), str):
+        return dict(result, errors=["unsupported_receipt_schema"])
     try:
         raw = _source_bytes(receipt)
     except ExportError as exc:
