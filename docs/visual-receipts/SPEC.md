@@ -1,86 +1,94 @@
-# Visual session receipts — product and engineering specification
+# Disposable visual session receipts
 
 ## Outcome
 
-Produce a concise visual record of registered session artifacts, verified cleanup
-results, retained files and unresolved outcomes. Keep source receipts available
-and separate logical file sizes from observed disk capacity. Generate locally
-without a model or network call.
+Show a concise illustration of registered session artifacts, verified cleanup,
+retained files and unresolved outcomes without accumulating local preview files.
+The default image is rendered in memory and returned as bytes. A client may
+present those bytes through a supported image transport. Only an explicit request
+to save an export creates a permanent report bundle.
+
+Registration is not proof of file creation or use. Current-operation deletion,
+registry totals, logical sizes and causal disk reclamation retain separate labels.
 
 ## Requirements and acceptance
 
 | ID | Requirement | Verification |
 | --- | --- | --- |
-| VR01 | SVG light/dark, PNG fallback and offline HTML inspector from one source JSON | Renderer/export tests and native PNG inspection |
-| VR02 | Recognisable file names, relative paths, roles, recorded sizes and reasons; bounded preview and explicit omitted count | Unicode, long-path and large-input tests |
-| VR03 | Unknown observations remain unknown; current-operation removal and registry removal totals have different labels | Null, empty and inventory fixtures |
-| VR04 | Registration never becomes an invented creation event; current registry is not a lifetime ledger | Service and renderer tests |
-| VR05 | Paused state is explicit even for an empty session; reporting does not resume GC or drain queued events | Paused metadata-only integration tests |
-| VR06 | Causal reclamation, logical/allocated removed bytes and observed capacity change remain independent | Positive capacity / zero deletion fixture |
-| VR07 | Freeze metadata in original cleanup receipt transaction; render outside collector and queue locks | Source review and service integration |
-| VR08 | Current session inventory is a read-only snapshot, not a synthetic cleanup success | Database unchanged tests |
-| VR09 | Same receipt/content reuses its output; collisions, hostile paths and symlinks cannot overwrite another file | Export adversarial tests |
-| VR10 | Output admission is bounded; no automatic report deletion while a collector hold applies | Quota tests; no pruning code |
-| VR11 | Background closeout creates reports when configured; hook delivery uses a prepared report or existing raw fallback | Native hook canary and outbox tests |
-| VR12 | Existing cleanup policies, service holds, credentials and source edits remain intact | Before/after policy and runtime readback |
+| VR01 | Default SVG preview stays in memory; no SVG, PNG, HTML or duplicate source JSON is written | No-write and repeated-preview tests |
+| VR02 | Names, relative paths, roles, recorded sizes and reasons remain readable; bounded detail states its omitted count | Renderer tests |
+| VR03 | Unknown remains unknown; current-operation removal differs from registry totals | Null and inventory fixtures |
+| VR04 | Registration never becomes an invented creation or read event | Service and renderer tests |
+| VR05 | Paused state remains visible; preview does not initialize state, drain queues or resume GC | Read-only integration tests |
+| VR06 | Logical/allocated removed bytes, observed capacity change and causal reclamation are independent | Renderer fixtures |
+| VR07 | Cleanup metadata is frozen in its original transaction; rendering is outside collector locks | Source review |
+| VR08 | A session inventory is a current read-only view with an explicit scope | Database and source preservation tests |
+| VR09 | Saved exports require explicit --keep before output access; legacy output-dir alone is rejected | CLI/service tests |
+| VR10 | A stale enabled:true configuration cannot restart automatic archiving or advertise old paths | Legacy configuration tests |
+| VR11 | Returning bytes means rendered, not displayed or viewed; unsupported delivery retains a concise raw receipt | Transport contract review |
+| VR12 | Existing GC policies, service holds, credentials and protected files remain intact | Before/after readback |
 
 ## Architecture
 
-`receipt_service` reads existing JUALM metadata with a SQLite read-only transaction.
-Its `artifact_snapshot` helper also captures a maximum of 1,000 rows inside the
-existing receipt transaction; full SQL aggregates and omitted counts describe
-the bounded detail. It does not stat artifact paths. Existing receipt schema is
-extended additively with `artifact_snapshot` and `collection_state`.
+`receipt_service` reads existing JUALM metadata in a SQLite read-only transaction.
+The existing snapshot captures at most 1,000 detail rows with full SQL aggregates
+and an omitted count. It never probes the registered artifact paths.
+A session inventory states that no cleanup ran and that queued events may still
+be unprocessed. Missing creation/read observations stay unknown.
 
-`jualm.session-inventory.v1` identifies a distinct read-only view. Its digest-based
-identity is stable for the same source state. It explicitly reports that no
-cleanup ran, leaves current-operation deletion counts and disk measurements null,
-and displays current registered rows. Unprocessed hook events may exist during a
-pause. Registration timestamps do not prove file creation.
+`receipt_visual` produces escaped SVG. Preview mode has no companion HTML link.
+`receipt_preview` validates the source and returns one bounded, hashed image as
+base64 in a `jualm.visual-preview.v1` response. Source identity is included, but
+neither a local path nor a duplicate source archive is produced. Unsupported PNG
+rendering returns an explicit error; it never silently writes converter scratch.
 
-`receipt_visual` turns supported source objects into escaped SVG and offline HTML.
-The inspector filters by status, searches names/paths/reasons, and supports dark
-and light appearance without network dependencies. Colour is accompanied by text.
+This is a memory-only lifecycle. No human-view detector, preview expiry, cleanup
+daemon, new artifact lease or deletion grant is needed. Process termination may
+discard memory; there are no local preview image files to recover. Operating
+system memory/swap behavior and the receiving client's own transcript/attachment
+retention are outside this renderer's control.
 
-`receipt_export` owns a dedicated report directory. It validates inputs, creates a
-private atomic bundle, records file hashes and optionally calls a bounded native
-PNG converter with literal arguments. Failure to produce PNG leaves SVG/HTML/JSON
-usable. Foreign files, symlinks and changed same-ID content are refused. Admission
-is bounded to 256 bundles / 128 MiB; capacity exhaustion is reported without deletion.
+## Commands and delivery
 
-## Integration and delivery
+`aps jualm visual-preview` accepts exactly one of `--session-id`,
+`--receipt-id`, `--input-json`, plus `--format svg|png` and
+`--theme light|dark`. SVG is the default. Dispatch occurs before broker
+initialization. No visual output configuration is needed.
 
-The new `aps jualm visual-report` command accepts exactly one of `--session-id`,
-`--receipt-id`, `--input-json`, an optional explicit `--output-dir`, and `--no-png`.
-It is handled before broker initialization. The JSON result lists actual files
-and conversion status. A private `visual-receipts.json` in the existing state
-directory can enable a dedicated output directory. Missing external parent means
-unavailable output, never an internal-disk fallback.
+The agent should call it before the final response only when the client has a
+supported image-bytes transport. The complete image bytes and hash can be passed
+to that transport in memory. JSON on stdout is not itself an inline image.
+Neither CLI success nor a successful upload proves that a person viewed it.
+A path-only client or a blocked image transport uses the concise raw receipt.
+It must not save a temporary image, recreate an archive, or switch transports to
+bypass a prior access-control denial.
 
-CLI sweep and queue drain prepare reports only after broker methods return.
-Native closeout hooks pass their session to the background drain. Regular hook
-delivery only looks up already-generated visual references; it does not run a
-converter. Keep existing raw receipt ID/idempotency key and delivery ledger.
-If visual preparation races delivery, raw fallback wins once; do not repost.
-SessionEnd is post-termination, so the agent finishing a task must explicitly call
-`visual-report` before its final response to show the image immediately.
+The legacy `visual-report` command without `--keep` delegates to a memory SVG
+preview. Supplying `--output-dir` without `--keep` fails before source or
+destination access. Explicit `visual-report --keep --output-dir ...` retains
+the existing bounded SVG/PNG/HTML/JSON exporter for a requested saved report.
+That archive is intentionally persistent; it is not the default preview.
 
-## Decisions and boundaries
+Legacy `prepare_reports` now returns an empty result and
+`prepared_reference` returns no path, regardless of old enabled configurations.
+Existing outbox IDs, raw receipt delivery and GC behavior are preserved.
+Background hooks do not materialize previews.
 
-- No new collector, scheduler, database schema migration or deletion authority.
-- No platform efficiency ranking from unverified denominators.
-- Historical JSON without snapshots stays visibly incomplete; never enrich a past
-  receipt with present-day file states and label it contemporaneous evidence.
-- Report retention uses admission bounds; actual cleanup stays with existing
-  policy-authorized lifecycle machinery. Reports do not silently delete themselves.
-- Each actual native provider rollout is verified separately. Skill discovery
-  links do not prove active sessions reloaded instructions.
-- Rollback restores only the changed runtime entrypoints/configuration to the
-  exact previous compatible release, preserving database and policies.
+## Evidence and existing reports
+
+The broker remains the canonical source for cleanup receipts. A legacy session
+inventory JSON may be the only exact historical snapshot; preserve it during a
+separately authorized retirement of old visual derivatives. Do not infer that an
+old file is safe to delete from its name, extension, age or SessionEnd alone.
+
+Retiring existing generated images is a bounded migration distinct from the
+memory-only preview path. It requires exact provenance, content/identity checks,
+closed consumers and independent review. Unknown, modified or active files stay.
+Do not recursively delete a report directory or alter paused collection policy.
 
 ## Release evidence
 
-Run targeted renderer, writer, service and lifecycle tests, the existing local
-CI/publication gate, independent review, native conversion and real report-only
-readback. Keep machine-specific evidence outside the public repository. A local
-installation, a public source branch and an AC fleet rollout are distinct outcomes.
+Run targeted renderer/service tests, the existing local CI and publication gate,
+independent review, and actual installed report-only canaries. Keep private device
+evidence outside the public repository. Installed runtime, source publication and
+native client image presentation are separate verification claims.

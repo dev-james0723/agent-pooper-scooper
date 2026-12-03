@@ -163,6 +163,91 @@ class ReceiptServiceTests(unittest.TestCase):
         self.assertEqual({path.name: path.read_bytes() for path in queue.glob("*.json")}, before)
         self.assertTrue(self.broker.status()["paused"])
 
+    def test_legacy_enabled_config_never_prepares_or_advertises_archives(self):
+        output = self.base / "legacy-reports"
+        (self.state / "visual-receipts.json").write_text(
+            json.dumps({"enabled": True, "output_dir": str(output)}))
+        with mock.patch("agent_pooper_scooper.receipt_export.export_visual_receipt") as export, \
+             mock.patch("agent_pooper_scooper.receipt_export.verify_visual_receipt") as verify:
+            self.assertEqual(service.prepare_reports(str(self.state), ["r1"], "visual-session"), [])
+            self.assertIsNone(service.prepared_reference(str(self.state), "r1", {"receipt_id": "r1"}))
+            export.assert_not_called()
+            verify.assert_not_called()
+        self.assertFalse(output.exists())
+
+    def test_output_directory_requires_explicit_keep_before_source_or_output_access(self):
+        output = self.base / "must-not-be-created"
+        with mock.patch.object(service, "_report_source", side_effect=AssertionError("source accessed")), \
+             mock.patch.object(service, "configured_output", side_effect=AssertionError("config accessed")):
+            result = service.generate_report(str(self.base / "missing-state"),
+                input_json=str(self.base / "missing-input"), output_dir=str(output))
+        self.assertEqual(result["reason"], "explicit_keep_required")
+        self.assertFalse(output.exists())
+
+    def test_preview_and_legacy_report_default_are_memory_only_readonly(self):
+        self.session()
+        self.broker.set_pause(True)
+        source = self.base / "resumable-worktree"
+        source.mkdir()
+        (source / "unknown.txt").write_text("keep this user file")
+        (self.state / "visual-receipts.json").write_text(json.dumps(
+            {"enabled": True, "output_dir": str(source)}))
+        def tree():
+            # SQLite read-only WAL connections can create/update coordination
+            # sidecars; they are not images or new per-session report archives.
+            return {str(p.relative_to(self.base)): p.read_bytes()
+                    for p in self.base.rglob("*") if p.is_file()
+                    and p.name not in ("jualm.sqlite3-wal", "jualm.sqlite3-shm")}
+        before = tree()
+        with mock.patch.object(jualm.JualmBroker, "initialize", side_effect=AssertionError("initialize")), \
+             mock.patch("agent_pooper_scooper.receipt_export.export_visual_receipt",
+                        side_effect=AssertionError("archive")):
+            result = service.generate_preview(str(self.state), session_id="visual-session")
+            legacy = service.generate_report(str(self.state), session_id="visual-session")
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["image"], legacy["image"])
+        self.assertEqual(result["retention"]["local_files_written"], 0)
+        self.assertNotIn("paths", result)
+        self.assertEqual(tree(), before)
+        self.assertTrue(self.broker.status()["paused"])
+
+    def test_explicit_keep_preserves_archive_feature(self):
+        self.session()
+        output = self.base / "requested-export"
+        result = service.generate_report(str(self.state), session_id="visual-session",
+                                         output_dir=str(output), keep=True, png=False)
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["retention_mode"], "explicit_archive")
+        self.assertTrue(Path(result["paths"]["svg"]).is_file())
+
+    def test_cli_preview_does_not_initialize_missing_state(self):
+        from argparse import Namespace
+        from agent_pooper_scooper import jualm_cli
+        missing = self.base / "absent-state"
+        args = Namespace(jualm_action="visual-preview", state_dir=str(missing),
+            session_id="s", receipt_id=None, input_json=None, format="svg", theme="light")
+        with mock.patch.object(jualm.JualmBroker, "initialize", side_effect=AssertionError("initialize")), \
+             mock.patch.object(jualm_cli, "_emit", return_value=0) as emit:
+            self.assertEqual(jualm_cli._run(args), 1)
+        self.assertEqual(emit.call_args.args[0]["reason"], "visual_preview_unavailable")
+        self.assertFalse(missing.exists())
+
+    def test_cli_preview_and_legacy_default_return_bytes_without_archive(self):
+        from argparse import Namespace
+        from agent_pooper_scooper import jualm_cli
+        self.session()
+        for action in ("visual-preview", "visual-report"):
+            args = Namespace(jualm_action=action, state_dir=str(self.state),
+                session_id="visual-session", receipt_id=None, input_json=None,
+                format="svg", theme="light", output_dir=None, no_png=True, keep=False)
+            with mock.patch.object(jualm.JualmBroker, "initialize", side_effect=AssertionError("initialize")), \
+                 mock.patch.object(jualm_cli, "_emit", return_value=0) as emit:
+                self.assertEqual(jualm_cli._run(args), 0)
+            result = emit.call_args.args[0]
+            self.assertEqual(result["schema"], "jualm.visual-preview.v1")
+            self.assertEqual(result["image"]["mime_type"], "image/svg+xml")
+            self.assertNotIn("paths", result)
+
 
 if __name__ == "__main__":
     unittest.main()

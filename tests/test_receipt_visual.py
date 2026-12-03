@@ -231,5 +231,21 @@ class VisualReceiptTests(unittest.TestCase):
             self.assertNotIn("此收據沒有登記產物", text)
 
 
+    def test_preview_has_no_nonexistent_companion_promises(self):
+        r = fixture()
+        r["capacity"]["volumes"] = [{"volume_id": str(i), "free_delta_bytes": 0} for i in range(3)]
+        text = render_svg(r, preview=True)
+        self.assertIn("即時預覽 · 不另存圖片", text)
+        self.assertIn("詳見原始收據", text)
+        for name in ("index.html", "receipt.json", "HTML"):
+            self.assertNotIn(name, text)
+
+    def test_archive_default_and_explicit_false_are_equal(self):
+        r = fixture()
+        self.assertEqual(render_svg(r), render_svg(r, preview=False))
+        self.assertIn("index.html", render_svg(r))
+        with self.assertRaises(ValueError):
+            render_svg(r, preview="yes")
+
 if __name__ == "__main__":
     unittest.main()

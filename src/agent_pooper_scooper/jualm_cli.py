@@ -73,12 +73,24 @@ def _run(args) -> int:
             )
 
         state_dir = getattr(args, "state_dir", None) or getattr(args, "parent_state_dir", None)
+        if act == "visual-preview":
+            from .receipt_service import generate_preview
+            try:
+                result = generate_preview(state_dir or "", session_id=args.session_id,
+                                          receipt_id=args.receipt_id, input_json=args.input_json,
+                                          format=args.format, theme=args.theme)
+                _emit(result)
+                return 0 if result.get("status") == "ready" else 1
+            except (OSError, ValueError) as exc:
+                return _emit({"status": "error", "error": type(exc).__name__,
+                              "reason": "visual_preview_unavailable", "local_files_written": 0}) or 1
         if act == "visual-report":
             from .receipt_service import generate_report
             try:
                 result = generate_report(state_dir or "", session_id=args.session_id,
                                          receipt_id=args.receipt_id, input_json=args.input_json,
-                                         output_dir=args.output_dir, png=not args.no_png)
+                                         output_dir=args.output_dir, png=not args.no_png,
+                                         keep=getattr(args, "keep", False))
                 _emit(result)
                 return 0 if result.get("status") in ("ready", "partial") else 1
             except (OSError, ValueError) as exc:
@@ -508,14 +520,23 @@ def add_commands(commands) -> None:
 
     add_state(sub.add_parser("reconcile", help="reconcile incomplete ops and expired leases"))
     dq = add_state(sub.add_parser("drain-queue", help="drain queued async hook events and run bounded sweep"))
-    dq.add_argument("--visual-session-id", help="prepare a report-only inventory after queue locks release")
+    dq.add_argument("--visual-session-id", help=argparse.SUPPRESS)
 
-    vr = add_state(sub.add_parser("visual-report", help="render a read-only visual receipt; never collect or initialize state"))
+    vp = add_state(sub.add_parser("visual-preview", help="return image bytes in memory; no local image files or archive"))
+    preview_source = vp.add_mutually_exclusive_group(required=True)
+    preview_source.add_argument("--session-id")
+    preview_source.add_argument("--receipt-id")
+    preview_source.add_argument("--input-json")
+    vp.add_argument("--format", choices=("svg", "png"), default="svg")
+    vp.add_argument("--theme", choices=("light", "dark"), default="light")
+
+    vr = add_state(sub.add_parser("visual-report", help="memory preview by default; use --keep for an explicitly requested archive"))
     source = vr.add_mutually_exclusive_group(required=True)
     source.add_argument("--session-id")
     source.add_argument("--receipt-id")
     source.add_argument("--input-json")
-    vr.add_argument("--output-dir", help="dedicated report output directory")
+    vr.add_argument("--keep", action="store_true", help="save an archive only when the user explicitly requests it")
+    vr.add_argument("--output-dir", help="dedicated archive directory; requires --keep")
     vr.add_argument("--no-png", action="store_true", help="generate SVG/HTML/JSON without native conversion")
 
     wr = add_state(sub.add_parser("wrap", help="run command inside JUALM managed scratch wrapper"))

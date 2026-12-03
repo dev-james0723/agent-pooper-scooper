@@ -194,10 +194,12 @@ def _metrics(v):
     ]
 
 
-def render_svg(receipt: dict, *, theme: str = "light") -> str:
+def render_svg(receipt: dict, *, theme: str = "light", preview: bool = False) -> str:
     """Return one accessible self-contained SVG. Never opens files or URLs."""
     if theme not in {"light", "dark"}:
         raise ValueError("invalid_visual_theme")
+    if type(preview) is not bool:
+        raise ValueError("invalid_visual_preview_mode")
     v = _view(receipt)
     dark = theme == "dark"
     p = {"bg": "#101725" if dark else "#F3F6FB", "panel": "#182235" if dark else "#FFFFFF",
@@ -208,9 +210,11 @@ def render_svg(receipt: dict, *, theme: str = "light") -> str:
     rows = v["items"][:SVG_ROWS]
     listheight = max(104, 57 * len(rows) + 44)
     height = 606 + listheight + 95
+    description = ("已登記產物、本次已驗證刪除、保留與待核實記錄。磁碟空間變化獨立顯示；建立來源未獨立記錄。"
+                   + ("即時預覽不另存圖片；完整資料以原始收據為準。" if preview else "完整逐檔資料見 HTML 與 JSON。"))
     pieces = [f'<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="{height}" viewBox="0 0 1100 {height}" role="img" aria-labelledby="receipt-title receipt-desc">',
               '<title id="receipt-title">Session 檔案收據</title>',
-              '<desc id="receipt-desc">已登記產物、本次已驗證刪除、保留與待核實記錄。磁碟空間變化獨立顯示；建立來源未獨立記錄。完整逐檔資料見 HTML 與 JSON。</desc>',
+              f'<desc id="receipt-desc">{description}</desc>',
               f'<rect width="1100" height="{height}" rx="24" fill="{p["bg"]}"/>',
               f'<g font-family="{_FONT}">']
 
@@ -243,7 +247,8 @@ def render_svg(receipt: dict, *, theme: str = "light") -> str:
             text(60, y, _short(volume["label"] or volume["volume_id"] or "卷別未記錄", 60), 15, "muted")
             text(1038, y, _bytes(volume["free_delta_bytes"], signed=True), 23, "blue", 700, "end")
         if len(volumes) > 2:
-            text(60, 504, f"另有 {len(volumes) - 2} 個卷別，見 HTML 明細。", 13, "muted")
+            text(60, 504, (f"另有 {len(volumes) - 2} 個卷別，詳見原始收據。" if preview else
+                           f"另有 {len(volumes) - 2} 個卷別，見 HTML 明細。"), 13, "muted")
     else:
         text(60, 436, "卷別未獨立記錄 · 原始收據觀測", 14, "muted")
         text(1038, 439, _bytes(v["capacity"]["free_delta_bytes"], signed=True), 32, "blue", 700, "end")
@@ -273,7 +278,9 @@ def render_svg(receipt: dict, *, theme: str = "light") -> str:
             if i < len(rows) - 1:
                 pieces.append(f'<path d="M60 {y + 34}H1038" stroke="{p["line"]}"/>')
     foot = 596 + listheight
-    text(38, foot + 31, "詳細篩選、時間與卷別：開啟同目錄 index.html  ·  原始證據：receipt.json", 13, "muted")
+    footer = ("即時預覽 · 不另存圖片；完整記錄以原始收據為準" if preview else
+              "詳細篩選、時間與卷別：開啟同目錄 index.html  ·  原始證據：receipt.json")
+    text(38, foot + 31, footer, 13, "muted")
     text(38, foot + 56, "收據 " + _short(v["receipt_id"], 53) + "   ·   Session " + _short(v["session_id"] or "未記錄", 43), 12, "muted")
     text(38, foot + 78, "登記範圍與快照上限可能限制覆蓋；此圖不改變任何清理決定。", 12, "muted")
     pieces.append("</g></svg>")

@@ -191,57 +191,64 @@ def session_inventory(state_dir: str, session_id: str) -> dict:
         conn.close()
 
 
+def _report_source(state_dir: str, *, session_id: str | None = None,
+                   receipt_id: str | None = None, input_json: str | None = None) -> dict:
+    if sum(value is not None for value in (session_id, receipt_id, input_json)) != 1:
+        raise ValueError("choose_one_report_source")
+    return (_read_json(input_json) if input_json else load_receipt(state_dir, receipt_id)
+            if receipt_id else session_inventory(state_dir, session_id))
+
+
+def generate_preview(state_dir: str, *, session_id: str | None = None,
+                     receipt_id: str | None = None, input_json: str | None = None,
+                     format: str = "svg", theme: str = "light") -> dict:
+    """Return image bytes without creating a local preview or archive."""
+    from .receipt_preview import preview_visual_receipt
+    body = _report_source(state_dir, session_id=session_id, receipt_id=receipt_id,
+                          input_json=input_json)
+    result = preview_visual_receipt(body, format=format, theme=theme)
+    result["source_mode"] = body.get("receipt_kind", "cleanup_receipt")
+    return result
+
+
 def generate_report(state_dir: str, *, session_id: str | None = None,
                     receipt_id: str | None = None, input_json: str | None = None,
-                    output_dir: str | None = None, png: bool = True) -> dict:
+                    output_dir: str | None = None, png: bool = True,
+                    keep: bool = False) -> dict:
+    """Compatibility entrypoint: memory preview unless an archive is explicit."""
+    if not keep:
+        if output_dir is not None:
+            return {"status": "error", "reason": "explicit_keep_required",
+                    "local_files_written": 0}
+        return generate_preview(state_dir, session_id=session_id, receipt_id=receipt_id,
+                                input_json=input_json)
     from .receipt_export import export_visual_receipt
     if sum(value is not None for value in (session_id, receipt_id, input_json)) != 1:
         raise ValueError("choose_one_report_source")
     target = output_dir or configured_output(state_dir)
     if target is None:
         return {"status": "not_configured", "reason": "visual_output_unavailable"}
-    body = (_read_json(input_json) if input_json else load_receipt(state_dir, receipt_id)
-            if receipt_id else session_inventory(state_dir, session_id))
+    body = _report_source(state_dir, session_id=session_id, receipt_id=receipt_id,
+                          input_json=input_json)
     result = export_visual_receipt(body, target, png=png)
     result["source_mode"] = body.get("receipt_kind", "cleanup_receipt")
+    result["retention_mode"] = "explicit_archive"
     return result
 
 
 def prepare_reports(state_dir: str, receipt_ids: list[str], session_id: str | None = None) -> list[dict]:
-    """Run only after collector/queue transactions and locks have been released."""
-    if configured_output(state_dir) is None:
-        return []
-    results = []
-    # A short bounded batch never turns the hook drain into a new daemon.
-    for rid in list(dict.fromkeys(receipt_ids))[:4]:
-        try:
-            results.append(generate_report(state_dir, receipt_id=rid))
-        except Exception as exc:
-            results.append({"status": "error", "receipt_id": rid, "error": type(exc).__name__})
-    if session_id:
-        try:
-            results.append(generate_report(state_dir, session_id=session_id))
-        except Exception as exc:
-            results.append({"status": "error", "error": type(exc).__name__})
-    return results
+    """Legacy hook compatibility: never create an automatic persistent report.
+
+    A stale enabled:true configuration is not an explicit request to save a
+    preview. On-demand clients call generate_preview and consume its bytes.
+    """
+    return []
 
 
 def prepared_reference(state_dir: str, receipt_id: str, receipt: dict | None = None) -> str | None:
-    """Verify an existing bundle; never render or change the delivery ledger."""
-    try:
-        _check_id(receipt_id)
-        target = configured_output(state_dir)
-        if not target:
-            return None
-        from .receipt_export import verify_visual_receipt
-        source = receipt if receipt is not None else load_receipt(state_dir, receipt_id)
-        if source.get("receipt_id") != receipt_id:
-            return None
-        result = verify_visual_receipt(source, target)
-        if result.get("status") not in ("ready", "partial"):
-            return None
-        paths = result["paths"]
-        preview = paths.get("png") or paths["svg"]
-        return "視覺收據已驗證；用原生圖片／附件工具展示 " + preview + "；完整清單 " + paths["html"]
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
+    """Never advertise a legacy archive as a default disposable preview.
+
+    Returning a path does not prove image presentation or consumer release.
+    The normal outbox keeps its existing raw receipt and delivery identity.
+    """
+    return None

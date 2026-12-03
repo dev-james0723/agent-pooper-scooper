@@ -37,9 +37,11 @@ JUALM_GUIDE_TEMPLATE = (
     "Avoid redundant files, reuse canonical deliverables, write disposable outputs into allocated scratch/disposable or register via "
     "'$HOME/.local/bin/aps jualm event --state-dir \"$HOME/.local/share/agent-pooper-scooper/jualm\"', "
     "seal after write closes, verify checkpoints, and relay any emitted '🧹 GC Receipt' in this originating chat without inventing counts. "
-    "Before the final response, run 'aps jualm visual-report --state-dir <existing-state-dir> --session-id <actual-session-id>' "
-    "and display the returned PNG/SVG using the client's image tool, with the HTML file list link. "
-    "A report-only inventory does not run cleanup; registration does not prove creation. Keep raw text if rendering is unavailable."
+    "Before the final response, if the client supports image bytes, run 'aps jualm visual-preview --state-dir <existing-state-dir> --session-id <actual-session-id>' "
+    "and pass the complete returned image bytes to that supported image tool without writing an SVG/PNG or archive. "
+    "Generation is not proof of display or human viewing. If only file paths are supported or delivery fails, relay the concise raw receipt. "
+    "Use visual-report --keep only when the user explicitly requests a saved export. "
+    "A report-only inventory does not run cleanup; registration does not prove creation."
 )
 
 

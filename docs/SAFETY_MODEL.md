@@ -35,3 +35,7 @@ Uncommitted files, Git worktrees, user-generated drafts, AI sessions and transcr
 - Trash or quarantine does not necessarily release disk space.
 
 Changes to cleanup eligibility require independent review and adversarial tests.
+
+## Memory-only receipt previews
+
+Default visual previews return image bytes without materializing local image files. They do not initialize or collect broker state, create archives, or grant deletion authority. A saved visual report requires explicit --keep; stale enabled output configuration never schedules an archive. Rendering or transport success is not evidence of human viewing. See [visual receipt specification](visual-receipts/SPEC.md).
