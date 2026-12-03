@@ -148,12 +148,14 @@ class ReceiptServiceTests(unittest.TestCase):
         self.broker.set_pause(True)
         self.broker.enqueue_hook_event({"kind":"session_end", "session_id":"visual-session",
             "task_id":"visual-task", "producer_id":"visual-agent", "provider":"claude", "event_id":"held-end"})
-        before = sorted((self.state / "event-queue").glob("*"))
+        queue = self.state / "queue"
+        before = {path.name: path.read_bytes() for path in queue.glob("*.json")}
+        self.assertEqual(len(before), 1)
         with mock.patch.object(service, "prepare_reports", return_value=[]) as prepare, mock.patch.object(jualm_cli, "_emit", return_value=0):
             result = jualm_cli._run(Namespace(jualm_action="drain-queue", state_dir=str(self.state), visual_session_id="visual-session"))
         self.assertEqual(result, 0)
         prepare.assert_called_once_with(str(self.state), [], "visual-session")
-        self.assertEqual(sorted((self.state / "event-queue").glob("*")), before)
+        self.assertEqual({path.name: path.read_bytes() for path in queue.glob("*.json")}, before)
         self.assertTrue(self.broker.status()["paused"])
 
 
