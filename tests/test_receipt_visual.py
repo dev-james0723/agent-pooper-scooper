@@ -1,10 +1,15 @@
 """Public synthetic checks for the deterministic receipt presentation layer."""
 import copy
 import math
+from pathlib import Path
+import sys
 import unittest
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from unittest.mock import patch
+
+# Bind imports to this source snapshot, including isolated publication checks.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agent_pooper_scooper.receipt_visual import render_html, render_svg
 

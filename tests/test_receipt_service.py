@@ -4,8 +4,12 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import sys
 import unittest
 from unittest import mock
+
+# Bind imports to this source snapshot, including isolated publication checks.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agent_pooper_scooper import jualm, receipt_service as service
 
@@ -114,8 +118,9 @@ class ReceiptServiceTests(unittest.TestCase):
     def test_fifo_config_returns_without_blocking(self):
         import os, subprocess, sys
         os.mkfifo(self.state / "visual-receipts.json")
-        code = "from agent_pooper_scooper.receipt_service import configured_output; import sys; assert configured_output(sys.argv[1]) is None"
-        result = subprocess.run([sys.executable, "-c", code, str(self.state)], timeout=3, capture_output=True)
+        code = "import sys; sys.path.insert(0, sys.argv[2]); from agent_pooper_scooper.receipt_service import configured_output; assert configured_output(sys.argv[1]) is None"
+        source = str(Path(__file__).resolve().parents[1] / "src")
+        result = subprocess.run([sys.executable, "-B", "-c", code, str(self.state), source], timeout=3, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_configured_output_rejects_root_symlink(self):

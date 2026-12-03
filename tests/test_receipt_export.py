@@ -15,6 +15,9 @@ import unittest
 from unittest.mock import patch
 import zlib
 
+# Bind imports to this source snapshot, including isolated publication checks.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from agent_pooper_scooper import receipt_export as export
 
 
@@ -163,9 +166,10 @@ class ReceiptExportTests(unittest.TestCase):
                 target.rename(preserved)
                 original = preserved.read_bytes()
                 os.mkfifo(target, 0o600)
-                program = ("import json,sys; from agent_pooper_scooper.receipt_export import verify_visual_receipt; "
+                program = ("import json,sys; sys.path.insert(0,sys.argv[2]); from agent_pooper_scooper.receipt_export import verify_visual_receipt; "
                            "print(json.dumps(verify_visual_receipt(json.loads(sys.stdin.read()),sys.argv[1])))")
-                process = subprocess.run([sys.executable, "-c", program, str(root)], input=json.dumps(data),
+                source = str(Path(__file__).resolve().parents[1] / "src")
+                process = subprocess.run([sys.executable, "-B", "-c", program, str(root), source], input=json.dumps(data),
                                          capture_output=True, text=True, timeout=5, check=True)
                 checked = json.loads(process.stdout)
                 self.assertEqual(checked["status"], "error")
